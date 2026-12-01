@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         OPA Optics
 // @namespace    opa-optics
-// @version      1.5.2
-// @description  Grouped server list, team health checks, resource unit estimate, per-server access explanations, and per-user server access and enrolled clients, for Okta Privileged Access.
+// @version      1.6.0
+// @description  Grouped server list, team health checks, resource unit estimate, per-server access explanations (who has access, and checks for any user), and per-user server access and enrolled clients, for Okta Privileged Access.
 // @match        https://*.pam.okta.com/t/*
 // @match        https://*.pam.oktapreview.com/t/*
 // @homepageURL  https://github.com/JayToll/opa-optics
@@ -18,20 +18,24 @@
  *
  * Unofficial: not made or supported by Okta.
  *
- * Four features for the Okta Privileged Access console:
+ * Features for the Okta Privileged Access console:
  *   1. Home page (/t/{team}/home): a drawer listing servers grouped by project, server type, name prefix, label
- *      or (for admins) your access, with search. It opens automatically on the home page (switchable in the
- *      drawer) and can be reopened with the "Grouped servers" button. Clicking a server opens its Accounts page.
- *      For admins, a Health tab checks policies (inactive, matching no servers, nobody in their groups, servers no
- *      policy covers), server agents (not seen recently, behind the latest version) and admin roles, with CSV exports.
- *   2. Server pages (/t/{team}/servers/{id}/...): a banner along the bottom of the page (or a side panel) showing which security policy rules cover the server,
- *      which of them grant you access, and why.
- *   3. User pages (/t/{team}/users/u/{user}): the servers that user can reach, split into standing access and access
- *      that needs an approved request, with the granting policy, rule and group, and a CSV export for access reviews.
- *      Also lists the devices (clients) the user has enrolled, flagging active clients on disabled or deleted users.
+ *      or (for security admins) your access, with search. It opens automatically on the home page (switchable in
+ *      the drawer) and can be reopened with the "Grouped servers" button. Clicking a server opens its Accounts page.
+ *      For admins, a Health tab checks server agents (not seen recently, behind the latest version) and admin roles,
+ *      and for security admins also policies (inactive, matching no servers, nobody in their groups, servers no
+ *      policy covers), with CSV exports.
+ *   2. Server pages (/t/{team}/servers/{id}/...), security admins: shown inside the page under the server's name
+ *      (or as a banner or side panel): which security policy rules cover the server, which grant you access and why,
+ *      who has access through each rule (with a CSV export), and a check of whether any named user has access.
+ *   3. User pages (/t/{team}/users/u/{user}): for security admins, the servers that user can reach, split into
+ *      standing access and access that needs an approved request, with the granting policy, rule and group, and a
+ *      CSV export for access reviews. For admins, the devices (clients) the user has enrolled, flagging active
+ *      clients on disabled or deleted users. Shown inside the page under the username, or as a side panel.
  *   4. For admins, a Licence tab in the home drawer estimates resource units (users, servers, SaaS apps, Active
  *      Directory accounts) using the resource unit calculator's rates, and compares them with the number bought.
  *      An estimate only: not a quote, and Okta's own count is what is billed.
+ *   5. For security admins, Connect / Request / No access badges next to server names in the console's own lists.
  *
  * Project page: https://github.com/JayToll/opa-optics
  *
@@ -44,15 +48,22 @@
  *   - Read-only. Makes GET requests to the same Okta Privileged Access host only.
  *   - Authenticates with the signed-in user's console session token, read from the cookie
  *     SFT_logged-in_store_{team} on every call. The token is never stored, logged or sent elsewhere.
- *   - Policy explanations need permission to read security policies (admin roles). Without it, the grouped list
- *     still works and the access features are hidden.
+ *   - Policy-derived features are shown only to users holding the security_admin role (POLICY_VIEWER_ROLES below).
+ *     Roles are read from the user's groups. Other users never trigger the security policy API call, and if roles
+ *     can't be read the policy features stay hidden. This is a display rule, not an access control: Okta's role
+ *     assignments decide who can read policies through the API.
  *   - CSV exports contain usernames, server names and access details. Cells that start with =, +, - or @ are
  *     prefixed with an apostrophe so spreadsheet programs don't treat them as formulas.
- *   - Access results are reconstructed from policy data, not Okta's own evaluation. System labels are derived
- *     from server fields (system.os_type from os_type, system.hostname from hostname).
- *   - Saves the chosen grouping in this site's localStorage under "opa-optics.grouped", and the number of resource
- *     units bought (per team) under "opa-optics.licence".
+ *   - Access results are reconstructed from policy data, not Okta's own evaluation. Server rules and Active
+ *     Directory account rules (RDP and SSH servers) are evaluated. System labels are derived from server fields
+ *     (hostname, canonical name, OS, OS type, cloud provider and AWS or GCP details); cloud details are read from
+ *     /all_servers. Rules on labels that can't be derived (system.azure_location) show as "might also have access".
+ *   - Saves display choices (grouping, positions) in this site's localStorage under "opa-optics.grouped", and the
+ *     number of resource units bought (per team) under "opa-optics.licence".
  *   - Relies on an undocumented cookie name and console URL structure, which Okta may change without notice.
+ *   - Inline display adds elements to the console's page: one isolated container (shadow root) after the heading
+ *     that shows the server or user name, and small badges inside table cells that show a server name. It finds
+ *     them by their text, not by the console's class names, and never changes or removes the console's own content.
  */
 (() => {
   // Only alert when run on the wrong site (a bookmarklet click). On console pages without a team in the path,
@@ -90,6 +101,81 @@
   const posSelect = (key, opts) => `<select class="pos" data-set="${key}" aria-label="Panel position" title="Panel position">${
     opts.map(([v, l]) => `<option value="${v}" ${settings[key] == v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   const SIDES = [['right', 'Right'], ['left', 'Left']];
+  const INLINE = ['inline', 'In the page'];
+
+  // ---------- Inline placement ----------
+  // An inline view goes just below the console's heading that shows the server or user name. The console's markup
+  // isn't documented, so the heading is found by its text, never by class names. If no heading is found within a
+  // few seconds, the view shows as a floating panel instead, and moves into the page if the heading appears later.
+  const SKIP_ANCHOR = 'a,button,option,select,textarea,input,label,td,th,li,nav,[role=cell],[role=gridcell],[role=row],[role=option],[role=menuitem],[role=tab],[role=link],[role=button]';
+  function pinned(el) {
+    for (let e = el; e && e != document.body; e = e.parentElement) if (/fixed|sticky/.test(getComputedStyle(e).position)) return true;
+    return false;
+  }
+  function findAnchor(text) {
+    const want = String(text || '').trim().toLowerCase();
+    if (!want || !document.body) return null;
+    const nav = navWidth();
+    let best = null, bestScore = -1;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const v = n.nodeValue;
+      if (v.length > want.length + 40 || !v.toLowerCase().includes(want)) continue;
+      // The element whose whole text is the name (text can be split across a few nodes).
+      let el = n.parentElement;
+      for (let i = 0; el && i < 3 && el.textContent.trim().toLowerCase() != want; i++) el = el.parentElement;
+      if (!el || el == document.body || el.textContent.trim().toLowerCase() != want) continue;
+      if (el.closest(SKIP_ANCHOR)) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height || r.left < nav - 1 || pinned(el)) continue;
+      const heading = el.closest('h1,h2,h3,h4,[role=heading]');
+      const level = heading ? Number((heading.tagName.match(/^H(\d)$/) || [])[1] || heading.getAttribute('aria-level') || 3) : 9;
+      const score = (10 - level) * 100 + (parseFloat(getComputedStyle(el).fontSize) || 0);
+      if (score > bestScore) { best = heading || el; bestScore = score; }
+    }
+    return best;
+  }
+  // The block goes after the heading's row, not inside it: climb out of rows (flex rows, grids with columns,
+  // inline elements) so it lands below the heading in the page's top-to-bottom flow.
+  function insertionPoint(anchor) {
+    let el = anchor;
+    for (let i = 0; i < 6 && el.parentElement && el.parentElement != document.body; i++) {
+      const cs = getComputedStyle(el.parentElement);
+      const row = (cs.display.includes('flex') && !cs.flexDirection.startsWith('column')) || cs.display.startsWith('inline')
+        || (cs.display.includes('grid') && cs.gridTemplateColumns.trim().split(/\s+/).length > 1);
+      if (!row && !getComputedStyle(el).display.startsWith('inline')) break;
+      el = el.parentElement;
+    }
+    return el;
+  }
+  // Puts a view's host where its chosen position says. Returns the position actually used:
+  // 'inline', 'waiting' (not shown yet, giving the page a moment to draw its heading), or a floating dock.
+  function positionView(view, mode, text, fallback) {
+    const h = view.host;
+    if (!h) return null;
+    if (mode == 'inline') {
+      const placed = h.isConnected && h.parentElement != document.body && view.after?.isConnected && view.anchor?.isConnected
+        && h.previousElementSibling == view.after;
+      if (placed) { view.missSince = 0; return 'inline'; }
+      const anchor = findAnchor(text), after = anchor && insertionPoint(anchor);
+      // A heading directly under <body> isn't part of a page layout the block can sit in; use a panel instead.
+      if (after && after.parentElement != document.body) { view.anchor = anchor; view.after = after; after.after(h); view.missSince = 0; return 'inline'; }
+      view.missSince ||= Date.now();
+      if (Date.now() - view.missSince < 3000 && !(h.isConnected && h.parentElement == document.body)) { h.remove(); return 'waiting'; }
+      mode = fallback;
+    }
+    if (h.parentElement != document.body) document.body.appendChild(h);
+    return mode;
+  }
+
+  // ---------- Who sees policy detail ----------
+  // Okta's role permissions are the real control over who can read security policies. This keeps OPA Optics' own
+  // display in step with them: policy-derived features show only to users holding one of these roles, and other
+  // users never call the security policy API. Widen it in your own copy if needed, for example
+  // ['security_admin', 'delegated_security_admin'].
+  const POLICY_VIEWER_ROLES = ['security_admin'];
+  // Roles that make someone an admin of some kind: they get the Health and Licence tabs and enrolled clients.
+  const ADMIN_ROLES = ['pam_admin', 'resource_admin', 'delegated_resource_admin', 'security_admin', 'delegated_security_admin', 'devops_admin'];
 
   function token() {
     const name = `SFT_logged-in_store_${team()}=`;
@@ -135,30 +221,72 @@
   }
 
   // ---------- Team data, cached per team ----------
-  let policyCache = null, serverCache = null;
-  async function policyData() {
-    if (policyCache && policyCache.team == team()) return policyCache;
+  let policyCache = null, serverCache = null, policyPromise = null;
+
+  // Roles are granted only through group membership. Use the roles on the user's own groups when the API includes
+  // them (it does on the teams tested), otherwise match against the team's group list, which carries them.
+  async function rolesFor(myGroups) {
+    if (myGroups.some(g => Array.isArray(g.roles))) return new Set(myGroups.flatMap(g => g.roles || []));
+    const ids = new Set(myGroups.map(g => g.id)), names = new Set(myGroups.map(g => g.name));
+    const groups = await all(`${base()}/groups`);
+    return new Set(groups.filter(g => ids.has(g.id) || names.has(g.name)).flatMap(g => g.roles || []));
+  }
+
+  // access is null unless the signed-in user holds a POLICY_VIEWER_ROLES role and Okta returns the policies.
+  // hidden says why: 'role' (not a security admin, policies never requested) or 'okta' (Okta refused a call).
+  function policyData() {
+    if (policyCache && policyCache.team == team()) return Promise.resolve(policyCache);
+    if (policyPromise && policyPromise.team == team()) return policyPromise.p;
+    const t = team(), p = loadPolicyData().then(d => { if (team() == t) policyCache = d; return d; })
+      .finally(() => { if (policyPromise && policyPromise.p == p) policyPromise = null; });
+    policyPromise = {team: t, p};
+    return p;
+  }
+  async function loadPolicyData() {
     const b = base();
     const me = (await get(`${b}/current_user`)).body;
-    let access = null;
+    let access = null, roles = new Set(), hidden = null;
     try {
-      const [policies, rgs, myGroups] = await Promise.all([all(`${b}/security_policy`), all(`${b}/resource_groups`), all(`${b}/users/${encodeURIComponent(me.name)}/groups`)]);
-      const projectToRg = {};
-      for (const g of rgs) for (const p of await all(`${b}/resource_groups/${g.id}/projects`)) projectToRg[p.id] = g;
-      access = {policies, projectToRg, myGroups};
+      const myGroups = await all(`${b}/users/${encodeURIComponent(me.name)}/groups`);
+      roles = await rolesFor(myGroups);
+      if (!POLICY_VIEWER_ROLES.some(r => roles.has(r))) hidden = 'role';
+      else {
+        const [policies, rgs] = await Promise.all([all(`${b}/security_policy`), all(`${b}/resource_groups`)]);
+        const projectToRg = {};
+        for (const g of rgs) for (const p of await all(`${b}/resource_groups/${g.id}/projects`)) projectToRg[p.id] = g;
+        access = {policies, projectToRg, myGroups};
+      }
     } catch (e) {
-      if (e.status != 401 && e.status != 403) throw e; // no permission to read policies: access features are hidden
+      if (e.status != 401 && e.status != 403) throw e; // Okta refused a call: policy features stay hidden
+      hidden = 'okta'; access = null;
     }
-    policyCache = {team: team(), me, access};
-    return policyCache;
+    return {team: team(), me, access, roles, isAdmin: ADMIN_ROLES.some(r => roles.has(r)), hidden};
   }
   async function serverList() {
     if (serverCache && serverCache.team == team()) return serverCache.servers;
-    const servers = (await all(`${base()}/servers?count=200`)).filter(s => !s.deleted_at || s.deleted_at.startsWith('0001'));
+    let servers = (await all(`${base()}/servers?count=200`)).filter(s => !s.deleted_at || s.deleted_at.startsWith('0001'));
+    if ((await policyData()).access) servers = await withCloudDetails(servers);
     serverCache = {team: team(), servers};
     return servers;
   }
-  const clearCaches = () => { policyCache = null; serverCache = null; healthCache = null; licenceCache = null; };
+  // Records from /servers can lack the cloud details that system labels such as system.cloud_provider come from.
+  // /all_servers (an admin endpoint) has them, so security admins merge them in by server ID. If it's refused or
+  // missing, the records are used as they are and rules on those labels show as "couldn't check".
+  async function withCloudDetails(servers, ids) {
+    let extra;
+    try { extra = await all(`${base()}/all_servers${ids ? '?' + ids.map(id => `id=${encodeURIComponent(id)}`).join('&') : ''}`); }
+    catch { return servers; }
+    const byId = new Map(extra.map(x => [x.id, x]));
+    return servers.map(s => {
+      const x = byId.get(s.id);
+      if (!x) return s;
+      const m = {...s, labels: {...(x.labels || {}), ...(s.labels || {})}};
+      for (const k of ['cloud_provider', 'instance_details', 'canonical_name', 'os', 'os_type'])
+        if ((m[k] === undefined || m[k] === null || m[k] === '') && k in x) m[k] = x[k];
+      return m;
+    });
+  }
+  const clearCaches = () => { policyCache = null; policyPromise = null; serverCache = null; healthCache = null; licenceCache = null; memberCache = {}; badgeData = null; };
 
   // ---------- Policy evaluation ----------
   const PRIVILEGE = {
@@ -168,45 +296,112 @@
   };
   const CONDITION = {access_request: 'Needs an approved access request', gateway: 'Connects through a gateway', mfa: 'Needs MFA'};
 
-  // Returns one result per server-rule selector. status: grants_you | grants_others | no_match | other_rg | inactive | unknown
+  // System labels Okta creates for every server (listed in Okta's server agent documentation), worked out from the
+  // server's own details. null means the server is known not to have the label. A label that can't be worked out
+  // (system.azure_location: Azure details aren't in the server data) is left out, so rules using it show as
+  // "couldn't check" rather than as not matching.
+  function systemLabels(server) {
+    const d = {}, set = (k, v) => { if (v !== undefined && v !== null && v !== '') d[k] = String(v).toLowerCase(); };
+    set('system.hostname', server.hostname);
+    set('system.canonical_name', server.canonical_name);
+    set('system.os', server.os);
+    set('system.os_type', server.os_type);
+    if ('cloud_provider' in server) {
+      const cp = String(server.cloud_provider || '').toLowerCase(), i = server.instance_details || {};
+      d['system.cloud_provider'] = cp || null;
+      if (cp == 'aws') { set('system.aws_account_id', i.account_id); set('system.aws_availability_zone', i.availability_zone); }
+      else d['system.aws_account_id'] = d['system.aws_availability_zone'] = null;
+      if (cp == 'gce') set('system.gcp_project_id', i.project_id); else d['system.gcp_project_id'] = null;
+      if (cp != 'azure') d['system.azure_location'] = null;
+    }
+    return d;
+  }
+
+  // The parts of a rule that pick servers. Server rules pick servers directly. Active Directory account rules name
+  // the servers their accounts can be used on: for RDP (servers) and for SSH (ssh_servers), by name or by label.
+  function serverSelectors(r) {
+    if (r.resource_type == 'server_based_resource') return (r.resource_selector?.selectors || []).map(s => ({s, via: 'server'}));
+    if (r.resource_type != 'active_directory_based_resource') return [];
+    const out = [];
+    for (const c of r.resource_selector?.selectors || []) {
+      const ad = c.selector || {};
+      for (const s of ad.servers?.selectors || []) out.push({s, via: 'ad_rdp', ad});
+      for (const s of ad.ssh_servers?.selectors || []) out.push({s, via: 'ad_ssh', ad});
+    }
+    return out;
+  }
+  function matchSelector(s, server, stored, derived) {
+    let derivedUsed = false, unknown = false;
+    if (s.selector_type == 'server_label') {
+      const parts = Object.entries(s.selector?.server_selector?.labels || {}).map(([k, v]) => {
+        if (stored[k] === v) return {ok: true, text: `${k} = ${v}`};
+        if (k in derived) return derived[k] !== null && derived[k] == String(v).toLowerCase()
+          ? (derivedUsed = true, {ok: true, text: `${k} = ${v} (from the server's details)`})
+          : {ok: false, text: `${k} = ${v}`};
+        if (k.startsWith('system.')) { unknown = true; return {ok: false, text: `${k} = ${v} (couldn't check this label)`}; }
+        return {ok: false, text: `${k} = ${v}`};
+      });
+      return {match: parts.length > 0 && parts.every(x => x.ok), unknown, derivedUsed, how: parts.map(x => x.text).join(', ')};
+    }
+    if (['individual_server', 'individual_server_account'].includes(s.selector_type))
+      return {match: s.selector?.server?.id == server.id, how: `Named server${s.selector?.username ? `, account ${s.selector.username}` : ''}`};
+    return {match: false, unknown: true, how: `Selector type ${s.selector_type} not checked`};
+  }
+  // Which Active Directory accounts a rule covers, in words.
+  function adAccounts(ad) {
+    const out = [], ia = ad.individual_accounts, sa = ad.shared_accounts;
+    if (ia) out.push(`individual accounts${ia.by_condition?.value ? ` matching ${ia.by_condition.value}` : ''}${ia.by_domain?.length ? ` in ${ia.by_domain.join(', ')}` : ''}`);
+    if (sa) {
+      const names = [...(sa.specific_accounts || []).map(a => a.account_name || a.account_sid), ...(sa.by_matching_names || [])];
+      out.push(`shared accounts${names.length ? `: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}` : ''}${sa.by_domain?.length ? ` in ${sa.by_domain.join(', ')}` : ''}`);
+    }
+    return out.join('; ');
+  }
+  // Privileges that apply on this server. For Active Directory account rules, RDP applies to the servers picked for
+  // RDP and SSH to those picked for SSH; reveal and rotate apply to the accounts wherever they are used.
+  function privilegesFor(r, vias) {
+    const on = (x, t) => x.privilege_type == t && x.privilege_value?.[t] !== false;
+    const list = [];
+    for (const x of r.privileges || []) {
+      if (r.resource_type != 'active_directory_based_resource') { list.push(PRIVILEGE[x.privilege_type] || x.privilege_type); continue; }
+      const v = x.privilege_value || {};
+      if (on(x, 'password_checkout_rdp') && vias.has('ad_rdp'))
+        list.push(`RDP with a checked-out Active Directory account${v.admin_level_permissions ? ', added to local Administrators' : v.remote_access_permissions ? ', added to Remote Desktop Users' : ''}`);
+      else if (on(x, 'password_checkout_ssh') && vias.has('ad_ssh')) list.push('SSH with a checked-out Active Directory account');
+      else if (on(x, 'reveal_password')) list.push('Reveal the account password');
+      else if (on(x, 'rotate_password')) list.push('Rotate the account password');
+    }
+    return list;
+  }
+
+  // Returns one result per rule that picks servers. A rule matches if any of its server selections matches.
+  // status: grants_you | grants_others | no_match | other_rg | inactive | unknown
   function evaluateServer(server, access, groups = access.myGroups) {
     const rg = access.projectToRg[server.project_id];
-    const stored = server.labels || {};
-    const derived = {};
-    if (server.os_type) derived['system.os_type'] = String(server.os_type).toLowerCase();
-    if (server.hostname) derived['system.hostname'] = String(server.hostname).toLowerCase();
+    const stored = server.labels || {}, derived = systemLabels(server);
     const inMyGroups = g => groups.some(m => m.id == g.id || m.name == g.name);
     const results = [];
     for (const p of access.policies) {
       const rgOk = !p.resource_group || p.resource_group.id == rg?.id;
       const groups = p.principals?.user_groups || [];
       const mine = groups.filter(inMyGroups).map(g => g.name);
-      for (const r of (p.rules || []).filter(r => r.resource_type == 'server_based_resource')) {
-        for (const s of r.resource_selector?.selectors || []) {
-          let match = false, how = '', derivedUsed = false, unknown = false;
-          if (s.selector_type == 'server_label') {
-            const parts = Object.entries(s.selector?.server_selector?.labels || {}).map(([k, v]) => {
-              if (stored[k] === v) return {ok: true, text: `${k} = ${v}`};
-              if (k in derived) return derived[k] == String(v).toLowerCase()
-                ? (derivedUsed = true, {ok: true, text: `${k} = ${v} (from the server's details)`})
-                : {ok: false, text: `${k} = ${v}`};
-              if (k.startsWith('system.')) { unknown = true; return {ok: false, text: `${k} = ${v} (not checked)`}; }
-              return {ok: false, text: `${k} = ${v}`};
-            });
-            match = parts.every(x => x.ok);
-            how = parts.map(x => x.text).join(', ');
-          } else if (['individual_server', 'individual_server_account'].includes(s.selector_type)) {
-            match = s.selector?.server?.id == server.id;
-            how = `Named server${s.selector?.username ? `, account ${s.selector.username}` : ''}`;
-          } else { unknown = true; how = `Selector type ${s.selector_type} not checked`; }
-          const status = !p.active ? 'inactive' : !rgOk ? 'other_rg' : unknown && !match ? 'unknown'
-            : !match ? 'no_match' : mine.length ? 'grants_you' : 'grants_others';
-          results.push({policyId: p.id, policy: p.name, rule: r.name, status, how, derivedUsed,
-            needsRequest: (r.conditions || []).some(c => c.condition_type == 'access_request'),
-            yourGroups: mine, allGroups: groups.map(g => g.name),
-            privileges: (r.privileges || []).map(x => PRIVILEGE[x.privilege_type] || x.privilege_type),
-            conditions: (r.conditions || []).map(c => CONDITION[c.condition_type] || c.condition_type)});
-        }
+      for (const r of p.rules || []) {
+        const sels = serverSelectors(r);
+        if (!sels.length) continue;
+        const checked = sels.map(x => ({...x, ...matchSelector(x.s, server, stored, derived)}));
+        const hits = checked.filter(x => x.match), match = hits.length > 0, unknown = !match && checked.some(x => x.unknown);
+        const shown = match ? hits : checked;
+        const ad = r.resource_type == 'active_directory_based_resource';
+        const status = !p.active ? 'inactive' : !rgOk ? 'other_rg' : unknown ? 'unknown'
+          : !match ? 'no_match' : mine.length ? 'grants_you' : 'grants_others';
+        results.push({policyId: p.id, policy: p.name, rule: r.name, status, ad,
+          how: [...new Set(shown.map(x => x.how))].join('; ') + (ad ? ` (Active Directory account rule${shown.every(x => x.via == 'ad_ssh') ? ', SSH' : shown.every(x => x.via == 'ad_rdp') ? ', RDP' : ''})` : ''),
+          derivedUsed: hits.some(x => x.derivedUsed),
+          needsRequest: (r.conditions || []).some(c => c.condition_type == 'access_request'),
+          yourGroups: mine, allGroups: groups.map(g => g.name),
+          accounts: ad ? [...new Set(shown.map(x => adAccounts(x.ad)).filter(Boolean))].join('; ') : '',
+          privileges: privilegesFor(r, new Set(shown.map(x => x.via))),
+          conditions: (r.conditions || []).map(c => CONDITION[c.condition_type] || c.condition_type)});
       }
     }
     return {rg, results};
@@ -243,6 +438,32 @@
     .panel.left, .panel.dock-left { left: calc(var(--nav, 0px) + 16px); right: auto; }
     select.pos { font: inherit; font-size: 12px; color: #3a4558; padding: 2px 4px; border: 1px solid #cfd6e0; border-radius: 4px; background: #fff; }`;
 
+  // In the page: a block under the console's heading that pushes the page down instead of covering it.
+  // The OPA Optics tag makes clear the content isn't the console's own.
+  const INLINE_CSS = `
+    .chip { display: none; font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: #4a5466;
+      background: #fff; border: 1px solid #d5dbe4; border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
+    .pill { font-weight: 600; }
+    .panel.dock-inline { position: relative; top: auto; right: auto; bottom: auto; left: auto; width: auto; max-height: none; overflow: visible;
+      z-index: auto; margin: 12px 0; border-radius: 8px; box-shadow: none; background: #fafbfc; display: block; }
+    .panel.dock-inline.yes { border-color: #c8dfd0; background: #f5faf7; }
+    .dock-inline header { position: static; background: transparent; border-bottom: 0; padding: 8px 12px; flex-wrap: wrap; }
+    .dock-inline .chip { display: inline-block; }
+    .panel.dock-inline header h2 { display: none; }
+    .panel.dock-inline .sum { flex: 1 1 240px; min-width: 0; white-space: normal; order: 0; }
+    .panel.dock-inline header select.pos { margin-right: 0; margin-left: auto; }
+    .dock-inline .pill { display: inline-block; font-size: 12px; border-radius: 999px; padding: 2px 9px; margin-right: 4px; background: #eef1f5; color: #3a4558; }
+    .dock-inline .yes .pill, .dock-inline .sum.yes .pill { background: #dff0e6; color: #15623a; }
+    .dock-inline .sum.req .pill { background: #f8ead0; color: #6e4609; }
+    .dock-inline .sum.no .pill { background: #f6e3da; color: #7a2e0c; }
+    .facts { display: none; }
+    .dock-inline .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 4px 18px; padding: 0 12px 10px; }
+    .facts:empty { display: none !important; }
+    .facts b { display: block; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #5b6576; }
+    .dock-inline .body { border-top: 1px solid #e3e8ee; padding: 10px 12px; max-height: none; overflow: visible; }
+    .dock-inline footer { background: transparent; padding: 6px 12px 10px; }
+    .fallback-note { display: none; } .fallback .fallback-note { display: inline; }`;
+
   // Server page: a banner along the bottom of the page. Overrides the side-panel layout used by the user panel.
   // Server page: by default a banner along the bottom of the page, beside the console's left-hand menu.
   // Can also be docked as a side panel on the right or left.
@@ -265,109 +486,283 @@
     .dock-bottom .context { margin: 0 0 8px; }
     .dock-bottom details { margin: 8px 0 6px; }
     .dock-bottom footer { padding: 6px 16px 8px; }
-    @media (max-width: 640px) { .dock-bottom { max-height: 60vh; left: 0; } .dock-bottom .sum { white-space: normal; } }`;
+    @media (max-width: 640px) { .dock-bottom { max-height: 60vh; left: 0; } .dock-bottom .sum { white-space: normal; } }` + INLINE_CSS;
 
-  const panel = {host: null, root: null, lastServer: null, collapsed: false, dismissed: null, renderId: 0};
+  const panel = {host: null, root: null, lastServer: null, collapsed: false, dismissed: null, renderId: 0, hostname: '', dock: null, server: null, who: null};
+  const SERVER_DOCKS = [INLINE, ['bottom', 'Bottom'], ...SIDES];
+  const SERVER_CSS = BANNER_CSS + `
+    .check { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 12px 0 4px; }
+    .check label { font-weight: 600; margin-right: 4px; }
+    .check input { font: inherit; padding: 4px 8px; border: 1px solid #cfd6e0; border-radius: 4px; min-width: 180px; }
+    .check button[type=submit], button.export { font-weight: 600; border: 1px solid #cfd6e0; background: #fff; padding: 3px 10px; }
+    .check-result:empty { display: none; }
+    .check-result { margin: 4px 0 10px; padding: 8px 10px; border: 1px solid #e3e8ee; border-radius: 6px; background: #fff; }
+    .check-result .answer { display: block; font-size: 14px; }
+    .warn { background: #fbf1dc; color: #6b4500; padding: 6px 10px; border-radius: 4px; margin: 6px 0; }
+    h3.sub { font-size: 13px; font-weight: 600; margin: 14px 0 4px; }
+    .who-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+    .who-head p { flex: 1; margin: 0; }
+    .grp { margin: 4px 0 0; } .grp b { font-weight: 600; }
+    button.person { font: inherit; color: #1f4f99; background: none; border: 0; padding: 0 2px; text-decoration: underline; text-decoration-color: #b8c7e0; }
+    button.person:hover { background: #eef3fb; } button.person.off { color: #8a5a00; }`;
+
+  const serverDock = () => SERVER_DOCKS.some(([v]) => v == settings.serverDock) ? settings.serverDock : 'inline';
+  const collapseLabel = (inline, collapsed) => inline ? (collapsed ? 'Why?' : 'Hide details') : (collapsed ? 'Show details' : 'Hide details');
 
   function mountPanel() {
-    if (panel.host && document.body.contains(panel.host)) return;
+    if (panel.host) return;
     panel.host = document.createElement('div');
     panel.host.id = 'opa-optics-panel';
+    panel.host.style.display = 'block';
     panel.root = panel.host.attachShadow({mode: 'open'});
-    panel.collapsed = !!settings.bannerCollapsed;
-    panel.root.innerHTML = `<style>${BANNER_CSS}</style><section class="panel dock-${settings.serverDock}${panel.collapsed ? ' collapsed' : ''}" role="complementary" aria-label="Access to this server">
-      <header><h2>Access to this server</h2><span class="sum wait" aria-live="polite">Checking policies…</span>
-        ${posSelect('serverDock', [['bottom', 'Bottom'], ...SIDES])}
+    panel.root.innerHTML = `<style>${SERVER_CSS}</style><section class="panel" role="complementary" aria-label="OPA Optics: access to this server">
+      <header><span class="chip">OPA Optics</span><h2>Access to this server</h2><span class="sum wait" aria-live="polite">Checking policies…</span>
+        ${posSelect('serverDock', SERVER_DOCKS)}
         <button data-act="refresh" title="Reload policies and groups">Refresh</button>
-        <button data-act="collapse" aria-expanded="${!panel.collapsed}" title="${panel.collapsed ? 'Show details' : 'Hide details'}">${panel.collapsed ? 'Show details' : 'Hide details'}</button>
+        <button data-act="collapse" aria-expanded="true">Hide details</button>
         <button data-act="close" title="Close" aria-label="Close">×</button></header>
+      <div class="facts"></div>
       <div class="body"></div>
-      <footer>Worked out from policy data, not Okta's own check.</footer></section>`;
+      <footer>Worked out from policy data, not Okta's own check. <span class="fallback-note">The server's name wasn't found on this page, so this shows as a panel.</span></footer></section>`;
     panel.root.addEventListener('click', e => {
       const btn = e.target.closest('button'), act = btn?.dataset.act;
       if (act == 'close') { panel.host.remove(); panel.lastServer = null; panel.dismissed = serverIdFromUrl(); }
       if (act == 'collapse') {
         panel.collapsed = !panel.collapsed;
-        settings.bannerCollapsed = panel.collapsed; saveSettings();
-        panel.root.querySelector('.panel').classList.toggle('collapsed', panel.collapsed);
-        btn.textContent = btn.title = panel.collapsed ? 'Show details' : 'Hide details'; btn.setAttribute('aria-expanded', String(!panel.collapsed));
+        if (panel.dock == 'inline') settings.inlineOpen = !panel.collapsed; else settings.bannerCollapsed = panel.collapsed;
+        saveSettings(); applyPanelState();
       }
       if (act == 'refresh') { clearCaches(); renderPanel(serverIdFromUrl(), true); }
+      if (act == 'who-export' && panel.who) exportWho(panel.who);
+      if (btn?.classList.contains('person')) {
+        const input = panel.root.querySelector('.check input');
+        input.value = btn.dataset.user;
+        runCheck(input.value);
+      }
     });
+    panel.root.addEventListener('submit', e => {
+      e.preventDefault();
+      runCheck(panel.root.querySelector('.check input').value);
+    });
+    panel.root.addEventListener('toggle', e => {
+      if (e.target.matches?.('details.who') && e.target.open && !panel.who) loadWho();
+    }, true);
     panel.root.addEventListener('change', e => {
       if (e.target.dataset.set != 'serverDock') return;
       settings.serverDock = e.target.value; saveSettings();
-      const el = panel.root.querySelector('.panel');
-      el.classList.remove('dock-bottom', 'dock-right', 'dock-left'); el.classList.add(`dock-${settings.serverDock}`);
+      placePanel();
     });
-    document.body.appendChild(panel.host);
-    applyLayout();
   }
 
-  const ruleHtml = x => `<div class="rule ${x.status}">
+  // Positions the panel and sets its classes for the position actually used.
+  function placePanel() {
+    if (!panel.host || !panel.server) return;
+    const wanted = serverDock();
+    const used = positionView(panel, wanted, panel.hostname, 'bottom');
+    if (!used || used == 'waiting') return;
+    if (used != panel.dock) {
+      panel.dock = used;
+      panel.collapsed = used == 'inline' ? !settings.inlineOpen : !!settings.bannerCollapsed;
+    }
+    const el = panel.root.querySelector('.panel');
+    el.classList.remove('dock-inline', 'dock-bottom', 'dock-right', 'dock-left');
+    el.classList.add(`dock-${used}`);
+    el.classList.toggle('fallback', wanted == 'inline' && used != 'inline');
+    panel.root.querySelector('select.pos').value = wanted;
+    applyPanelState();
+    applyLayout();
+  }
+  function applyPanelState() {
+    const el = panel.root.querySelector('.panel'), btn = panel.root.querySelector('[data-act=collapse]');
+    el.classList.toggle('collapsed', panel.collapsed);
+    btn.textContent = btn.title = collapseLabel(panel.dock == 'inline', panel.collapsed);
+    btn.setAttribute('aria-expanded', String(!panel.collapsed));
+  }
+
+  const ruleHtml = (x, who = 'your') => `<div class="rule ${x.status}">
       <h3>${esc(x.policy)} <span class="r">/ ${esc(x.rule)}</span></h3>
       <p>Matches on ${esc(x.how)}</p>
-      ${x.status == 'grants_you' ? `<p>Through your group${x.yourGroups.length > 1 ? 's' : ''}: ${esc(x.yourGroups.join(', '))}</p>`
+      ${x.status == 'grants_you' ? `<p>Through ${who} group${x.yourGroups.length > 1 ? 's' : ''}: ${esc(x.yourGroups.join(', '))}</p>`
         : x.allGroups.length ? `<p>Groups: ${esc(x.allGroups.join(', '))}</p>` : ''}
+      ${x.accounts ? `<p>Active Directory accounts: ${esc(x.accounts)}</p>` : ''}
       <p>${esc(x.privileges.join(', ') || 'No privileges listed')}</p>
       ${x.conditions.length ? `<p class="note">${esc(x.conditions.join('. '))}</p>` : ''}
       ${x.derivedUsed ? `<p class="muted">Matched using a system label derived from the server's details.</p>` : ''}</div>`;
   const REASON = {no_match: "Doesn't match this server", other_rg: 'Policy belongs to another resource group', inactive: 'Policy is inactive'};
+  const rulesWord = n => `${n} ${n == 1 ? 'policy rule' : 'policy rules'}`;
+  const uniq = list => [...new Set(list)];
 
   async function renderPanel(serverId, force) {
     if (!serverId || serverId === panel.dismissed) return;
     if (serverId === panel.lastServer && !force) return;
+    if (serverId !== panel.lastServer) { panel.host?.remove(); panel.server = null; }
     panel.lastServer = serverId;
-    mountPanel();
-    const body = panel.root.querySelector('.body');
-    const sum = panel.root.querySelector('.sum');
-    const setSum = (cls, text) => { sum.className = `sum ${cls}`; sum.textContent = text; };
     const id = ++panel.renderId;
-    setSum('wait', 'Checking policies…');
-    body.innerHTML = '';
     try {
       const d = await policyData();
-      const server = (await get(`${base()}/servers/${serverId}`)).body;
+      if (id !== panel.renderId) return;
+      // Policy detail is for security admins only. Everyone else sees nothing on server pages.
+      if (!d.access) { panel.host?.remove(); panel.server = null; return; }
+      const [server] = await withCloudDetails([(await get(`${base()}/servers/${serverId}`)).body], [serverId]);
       if (id !== panel.renderId) return; // moved to another server while loading
+      mountPanel();
+      panel.server = server; panel.hostname = server.hostname; panel.who = null; panel.dock = null; panel.missSince = 0;
       panel.root.querySelector('h2').textContent = `Access to ${server.hostname}`;
-      if (!d.access) {
-        setSum('wait', "Your account can't read security policies.");
-        body.innerHTML = `<p class="muted">Your account can't read security policies, so access to this server can't be explained here.</p>`;
-        return;
-      }
       const {rg, results} = evaluateServer(server, d.access);
       const yours = results.filter(x => x.status == 'grants_you');
-      const others = results.filter(x => x.status == 'grants_others');
       const unknown = results.filter(x => x.status == 'unknown');
       const out = results.filter(x => REASON[x.status]);
-      const rules = n => `${n} ${n == 1 ? 'policy rule' : 'policy rules'}`;
-      const answer = !yours.length ? `<p class="answer no">No policy gives you access to this server.</p>`
-        : yours.some(x => !x.needsRequest) ? `<p class="answer yes">You can connect through ${rules(yours.length)}.</p>`
-        : `<p class="answer yes">You can request access through ${rules(yours.length)}.</p>`;
-      const via = yours.length ? `: ${[...new Set(yours.map(x => x.policy))].join(', ')}` : '';
-      setSum(yours.length ? 'yes' : 'no', (!yours.length ? 'No policy gives you access to this server.'
-        : yours.some(x => !x.needsRequest) ? `You can connect through ${rules(yours.length)}` : `You can request access through ${rules(yours.length)}`) + via);
+      const covering = results.filter(x => x.status == 'grants_you' || x.status == 'grants_others');
+      const standing = yours.some(x => !x.needsRequest);
+      const sum = panel.root.querySelector('.sum');
+      const via = yours.length ? `: ${uniq(yours.map(x => x.policy)).join(', ')}` : '';
+      sum.className = `sum ${!yours.length ? 'no' : standing ? 'yes' : 'yes req'}`;
+      sum.innerHTML = !yours.length ? `<span class="pill">No access</span> No policy gives you access to this server.`
+        : `<span class="pill">${standing ? 'You can connect' : 'You can request access'}</span> through ${esc(rulesWord(yours.length) + via)}`;
+      panel.root.querySelector('.panel').classList.toggle('yes', !!yours.length);
+      const facts = panel.root.querySelector('.facts');
+      facts.innerHTML = yours.length ? [
+        ['Through your groups', uniq(yours.flatMap(x => x.yourGroups)).join(', ')],
+        ['Privileges', uniq(yours.flatMap(x => x.privileges)).join('; ') || 'None listed'],
+        ['Conditions', uniq(yours.flatMap(x => x.conditions)).join('; ') || 'None']
+      ].map(([k, v]) => `<div><b>${esc(k)}</b>${esc(v)}</div>`).join('') : '';
       const grid = list => `<div class="grid">${list}</div>`;
-      body.innerHTML = `${answer}
+      panel.root.querySelector('.body').innerHTML = `
         <p class="context">Signed in as ${esc(d.me.name)}. ${esc(cap(server.os_type) || 'Unknown OS')} server in ${esc(rg?.name || 'an unknown resource group')}.</p>
-        ${yours.length ? grid(yours.map(ruleHtml).join('')) : ''}
-        ${unknown.length ? `<details open><summary>Couldn't check (${unknown.length})</summary>${grid(unknown.map(ruleHtml).join(''))}</details>` : ''}
-        ${others.length ? `<details><summary>Also covers this server, for other groups (${others.length})</summary>${grid(others.map(ruleHtml).join(''))}</details>` : ''}
+        ${yours.length ? grid(yours.map(x => ruleHtml(x)).join('')) : ''}
+        ${unknown.length ? `<details open><summary>Couldn't check (${unknown.length})</summary>${grid(unknown.map(x => ruleHtml(x)).join(''))}</details>` : ''}
+        <form class="check" autocomplete="off"><label for="opa-check">Check another user</label>
+          <input id="opa-check" type="text" spellcheck="false" placeholder="Username" required>
+          <button type="submit">Check</button></form>
+        <div class="check-result" aria-live="polite"></div>
+        <details class="who"><summary>Who has access (${rulesWord(covering.length)})</summary><div class="who-body"><p class="muted">Loading group members…</p></div></details>
         ${out.length ? `<details><summary>Ruled out (${out.length})</summary>${grid(out.map(x =>
           `<div class="rule"><h3>${esc(x.policy)} <span class="r">/ ${esc(x.rule)}</span></h3><p>${REASON[x.status]}. ${esc(x.how)}</p></div>`).join(''))}</details>` : ''}`;
+      placePanel();
     } catch (e) {
-      if (id === panel.renderId) { setSum('no', "Couldn't check access."); body.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+      if (id !== panel.renderId) return;
+      mountPanel();
+      panel.server = panel.server || {hostname: ''};
+      const sum = panel.root.querySelector('.sum');
+      sum.className = 'sum no'; sum.textContent = "Couldn't check access.";
+      panel.root.querySelector('.facts').innerHTML = '';
+      panel.root.querySelector('.body').innerHTML = `<p class="err">${esc(e.message)}</p>`;
+      placePanel();
     }
+  }
+
+  // ---------- Check another user ----------
+  async function runCheck(name) {
+    name = String(name || '').trim();
+    const box = panel.root.querySelector('.check-result');
+    if (!name || !panel.server?.id) return;
+    const server = panel.server;
+    box.innerHTML = `<p class="muted">Checking ${esc(name)}…</p>`;
+    try {
+      const d = await policyData();
+      if (!d.access) { box.innerHTML = ''; return; }
+      const user = (await get(`${base()}/users/${encodeURIComponent(name)}`)).body;
+      const groups = await all(`${base()}/users/${encodeURIComponent(user.name)}/groups`);
+      if (panel.server !== server) return;
+      const results = evaluateServer(server, d.access, groups).results;
+      const grants = results.filter(x => x.status == 'grants_you');
+      const maybe = results.filter(x => x.status == 'unknown' && x.yourGroups.length);
+      const standing = grants.some(x => !x.needsRequest);
+      const status = String(user.status || '').toUpperCase();
+      const link = `/t/${encodeURIComponent(team())}/users/u/${encodeURIComponent(user.name)}`;
+      box.innerHTML = `
+        <p class="answer ${grants.length ? 'yes' : 'no'}">${!grants.length ? (maybe.length ? `${esc(user.name)} might have access, through ${esc(rulesWord(maybe.length))} that couldn't be fully checked.` : `No policy gives ${esc(user.name)} access to this server.`)
+          : `${esc(user.name)} can ${standing ? 'connect' : 'request access'} through ${esc(rulesWord(grants.length))}.`}${grants.length && maybe.length ? ` ${maybe.length} more couldn't be fully checked.` : ''}</p>
+        <p class="context">In ${groups.length} group${groups.length == 1 ? '' : 's'}: ${esc(groups.map(g => g.name).join(', ') || 'none')}. <a href="${esc(link)}">Open their user page</a></p>
+        ${status && status != 'ACTIVE' ? `<p class="warn">This user is ${esc(status.toLowerCase())}. Okta blocks their sign-in, so this access can't be used, but their groups still grant it on paper.</p>` : ''}
+        ${grants.length ? `<div class="grid">${grants.map(x => ruleHtml(x, 'their')).join('')}</div>` : ''}
+        ${maybe.length ? `<div class="grid">${maybe.map(x => ruleHtml(x, 'their')).join('')}</div>` : ''}`;
+    } catch (e) {
+      if (panel.server !== server) return;
+      box.innerHTML = `<p class="err">${esc(e.status == 404 ? `No user called ${name} in this team.`
+        : e.status == 403 || e.status == 401 ? "Your account can't read this user or their groups." : e.message)}</p>`;
+    }
+  }
+
+  // ---------- Who has access ----------
+  let memberCache = {};
+  function groupMembers(name) {
+    const k = `${team()}::${name}`;
+    if (!memberCache[k]) memberCache[k] = all(`${base()}/groups/${encodeURIComponent(name)}/users`).catch(e => { delete memberCache[k]; throw e; });
+    return memberCache[k];
+  }
+  // Every active rule that matches the server, plus rules that might (a label couldn't be checked), the groups
+  // they name, and their members. Workloads aren't listed.
+  async function whoHasAccess(server) {
+    const d = await policyData();
+    const results = evaluateServer(server, d.access, []).results;
+    const rules = results.filter(x => x.status == 'grants_others'), maybe = results.filter(x => x.status == 'unknown');
+    const members = {};
+    for (const g of uniq([...rules, ...maybe].flatMap(x => x.allGroups))) members[g] = await groupMembers(g);
+    const people = new Map();
+    for (const x of rules) for (const g of x.allGroups) for (const u of members[g] || []) {
+      const p = people.get(u.name) || people.set(u.name, {user: u, standing: false, request: false}).get(u.name);
+      if (x.needsRequest) p.request = true; else p.standing = true;
+    }
+    const maybePeople = new Map();
+    for (const x of maybe) for (const g of x.allGroups) for (const u of members[g] || []) if (!people.has(u.name)) maybePeople.set(u.name, u);
+    return {server, rules, maybe, members, people: [...people.values()], maybePeople: [...maybePeople.values()], at: new Date()};
+  }
+  async function loadWho() {
+    const server = panel.server, box = panel.root.querySelector('.who-body');
+    try {
+      const w = await whoHasAccess(server);
+      if (panel.server !== server) return;
+      panel.who = w;
+      const active = w.people.filter(p => isActiveStatus(p.user.status));
+      const canConnect = active.filter(p => p.standing).length, requestOnly = active.filter(p => !p.standing).length;
+      const inactive = w.people.length - active.length;
+      const maybeActive = w.maybePeople.filter(u => isActiveStatus(u.status)).length;
+      const LIMIT = 40;
+      const person = u => `<button type="button" class="person${isActiveStatus(u.status) ? '' : ' off'}" data-user="${esc(u.name)}" title="Check ${esc(u.name)}">${esc(u.name)}${isActiveStatus(u.status) ? '' : ` (${esc(String(u.status || 'inactive').toLowerCase())})`}</button>`;
+      const card = (x, maybe) => `<div class="rule ${maybe ? 'unknown' : 'grants_others'}">
+          <h3>${esc(x.policy)} <span class="r">/ ${esc(x.rule)}</span></h3>
+          ${maybe ? `<p class="note">${esc(x.how)}</p>` : x.ad ? `<p>${esc(x.how)}</p>` : ''}
+          ${x.accounts ? `<p>Active Directory accounts: ${esc(x.accounts)}</p>` : ''}
+          <p>${esc(x.privileges.join(', ') || 'No privileges listed')}${x.needsRequest ? '' : '. Standing access'}</p>
+          ${x.conditions.length ? `<p class="note">${esc(x.conditions.join('. '))}</p>` : ''}
+          ${x.allGroups.length ? x.allGroups.map(g => { const m = w.members[g] || [];
+            return `<p class="grp"><b>${esc(g)}</b> <span class="muted">${m.filter(u => isActiveStatus(u.status)).length} active</span><br>${
+              m.length ? m.slice(0, LIMIT).map(person).join(', ') + (m.length > LIMIT ? ` <span class="muted">and ${m.length - LIMIT} more, in the CSV</span>` : '') : '<span class="muted">No members</span>'}</p>`; }).join('')
+            : '<p class="muted">No user groups. It may grant access to workloads only.</p>'}</div>`;
+      box.innerHTML = !w.rules.length && !w.maybe.length ? `<p class="muted">No active policy rule covers this server.</p>` : `
+        <div class="who-head"><p>${canConnect} ${canConnect == 1 ? 'person' : 'people'} can connect${requestOnly ? `, and ${requestOnly} more can request access` : ''}.${
+          maybeActive ? ` ${maybeActive} more might, through rules that couldn't be fully checked.` : ''}${inactive ? ` ${inactive} group member${inactive == 1 ? ' isn\'t' : 's aren\'t'} active.` : ''}</p>
+          <button type="button" class="export" data-act="who-export" title="Download everyone with access as a CSV file">Export CSV</button></div>
+        ${w.rules.length ? `<div class="grid">${w.rules.map(x => card(x, false)).join('')}</div>` : ''}
+        ${w.maybe.length ? `<h3 class="sub">Might also have access (${rulesWord(w.maybe.length)} couldn't be fully checked)</h3><div class="grid">${w.maybe.map(x => card(x, true)).join('')}</div>` : ''}
+        <p class="muted">Click a name to check that person. Workloads aren't listed.</p>`;
+    } catch (e) {
+      if (panel.server === server) box.innerHTML = `<p class="err">${esc(e.status == 403 || e.status == 401 ? "Your account can't list the members of these groups." : e.message)}</p>`;
+    }
+  }
+  function exportWho(w) {
+    const at = w.at.toISOString(), rows = [];
+    for (const [list, match] of [[w.rules, 'matches'], [w.maybe, "couldn't check"]])
+      for (const x of list) for (const g of x.allGroups) for (const u of w.members[g] || [])
+        rows.push([w.server.hostname, w.server.id, u.name, u.status, u.user_type, match, x.needsRequest ? 'on request' : 'standing',
+          x.policy, x.rule, x.ad ? 'active directory account' : 'server', g, x.privileges.join('; '), x.accounts, x.conditions.join('; '), x.how, at]);
+    downloadCsv(`OPA who has access - ${w.server.hostname} - ${at.slice(0, 10)}.csv`,
+      ['server', 'server_id', 'user', 'user_status', 'user_type', 'rule_match', 'access', 'policy', 'rule', 'rule_type', 'via_group',
+        'privileges', 'ad_accounts', 'conditions', 'matched_on', 'checked_at'], rows);
   }
 
   // =====================================================================
   // Feature 2: grouped server drawer on the home page
   // =====================================================================
   const STORE_KEY = 'opa-optics.grouped';
-  const settings = Object.assign({by: 'project', segments: 2, label: '', mineOnly: false, autoOpen: true, staleDays: 7, bannerCollapsed: false, serverDock: 'bottom', side: 'right'}, (() => {
+  const settings = Object.assign({by: 'project', segments: 2, label: '', mineOnly: false, autoOpen: true, staleDays: 7, bannerCollapsed: false,
+    serverDock: 'inline', side: 'right', userDock: 'inline', inlineOpen: false, listBadges: true}, (() => {
     try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); } catch { return {}; }
   })());
   const saveSettings = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch {} };
+  // 1.6.0 made "in the page" the default position. Move anyone still on the old default banner to it, once.
+  if (!settings.v) { if (settings.serverDock == 'bottom') settings.serverDock = 'inline'; settings.v = 2; saveSettings(); }
   const ACCESS_GROUP = {connect: 'You can connect', request: 'You can request access', none: 'No policy access'};
 
   const DRAWER_CSS = `
@@ -452,8 +847,8 @@
 
   async function loadDrawerData() {
     const [servers, d] = await Promise.all([serverList(), policyData()]);
-    if (d.access) servers.forEach(s => s._access = accessSummary(s, d.access));
-    drawer.data = {team: team(), servers, hasAccess: !!d.access};
+    servers.forEach(s => { s._access = d.access ? accessSummary(s, d.access) : undefined; });
+    drawer.data = {team: team(), servers, hasAccess: !!d.access, isAdmin: d.isAdmin};
   }
 
   const groupKey = s => {
@@ -504,8 +899,8 @@
       loadDrawerData().then(drawDrawer).catch(e => { slot.innerHTML = shell(`<p class="msg err">${esc(e.message)}</p>`); });
       return;
     }
-    const {servers, hasAccess} = drawer.data;
-    const tabs = hasAccess ? `<div class="tabs" role="tablist">
+    const {servers, hasAccess, isAdmin} = drawer.data;
+    const tabs = isAdmin ? `<div class="tabs" role="tablist">
         <button class="tab" role="tab" data-tab="servers" aria-selected="${!['health', 'licence'].includes(drawer.tab)}">Servers</button>
         <button class="tab" role="tab" data-tab="health" aria-selected="${drawer.tab == 'health'}">Health</button>
         <button class="tab" role="tab" data-tab="licence" aria-selected="${drawer.tab == 'licence'}">Licence</button></div>` : '';
@@ -519,7 +914,7 @@
         saveSettings(); drawDrawer();
       }));
     };
-    if (drawer.tab == 'licence' && hasAccess) {
+    if (drawer.tab == 'licence' && isAdmin) {
       const ready = licenceCache && licenceCache.team == team();
       slot.innerHTML = shell(`
         <header><div class="top"><h2>Resource units</h2>
@@ -535,15 +930,15 @@
         .catch(e => { const l = slot.querySelector('.list'); if (l) l.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; });
       return;
     }
-    if (drawer.tab == 'health' && hasAccess) {
+    if (drawer.tab == 'health' && isAdmin) {
       const ready = healthCache && healthCache.team == team();
       slot.innerHTML = shell(`
         <header><div class="top"><h2>Team health</h2>
           ${posSelect('side', SIDES)}
           <button class="x" data-act="refresh" title="Reload servers, policies and roles">Refresh</button>
           <button class="x close" data-act="close" aria-label="Close">×</button></div>${tabs}</header>
-        <div class="list">${ready ? healthHtml(healthCache) : '<p class="msg">Checking policies, servers and roles…</p>'}</div>
-        <footer>Server rules only. Coverage ignores who is in each policy's groups. Worked out from policy data, not Okta's own check.</footer>`);
+        <div class="list">${ready ? healthHtml(healthCache) : `<p class="msg">Checking ${hasAccess ? 'policies, ' : ''}servers and roles…</p>`}</div>
+        <footer>${hasAccess ? "Server and Active Directory account rules. Coverage ignores who is in each policy's groups. Worked out from policy data, not Okta's own check." : 'Policy checks are shown to security admins.'}</footer>`);
       wireCommon();
       slot.querySelectorAll('[data-export]').forEach(b => b.addEventListener('click', () => exportHealth(b.dataset.export)));
       if (!ready) loadHealth().then(() => { if (drawer.open && drawer.tab == 'health') drawDrawer(); })
@@ -566,6 +961,7 @@
           ${settings.by == 'prefix' ? `<label>Segments <select data-set="segments">${[1, 2, 3].map(n => `<option ${n == settings.segments ? 'selected' : ''}>${n}</option>`).join('')}</select></label>` : ''}
           ${settings.by == 'label' ? `<label>Label <select data-set="label">${keys.map(k => `<option ${k == settings.label ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>` : ''}
           ${hasAccess ? `<label><input type="checkbox" data-set="mineOnly" ${settings.mineOnly ? 'checked' : ''}> Only servers I can reach</label>` : ''}
+          ${hasAccess ? `<label><input type="checkbox" data-set="listBadges" ${settings.listBadges ? 'checked' : ''}> Access badges in the console's lists</label>` : ''}
           <label><input type="checkbox" data-set="autoOpen" ${settings.autoOpen ? 'checked' : ''}> Open automatically</label>
         </div></header>
       <div class="list">${listHtml()}</div>
@@ -594,24 +990,25 @@
     if (healthCache && healthCache.team == team()) return healthCache;
     const d = await policyData();
     const b = base();
-    const [servers, groups, serviceUsers] = await Promise.all([serverList(), all(`${b}/groups`),
+    const [servers, groups, serviceUsers] = await Promise.all([serverList(),
+      all(`${b}/groups`).catch(e => (e.status == 401 || e.status == 403) ? null : Promise.reject(e)),
       all(`${b}/service_users`).catch(e => (e.status == 401 || e.status == 403) ? null : Promise.reject(e))]);
-    const activePolicies = d.access.policies.filter(p => p.active);
+    const activePolicies = d.access ? d.access.policies.filter(p => p.active) : [];
 
     // Members of the groups that matter: groups used by active policies, and groups holding admin roles.
     const needed = new Set();
     for (const p of activePolicies) for (const g of p.principals?.user_groups || []) needed.add(g.name);
-    for (const g of groups) if ((g.roles || []).length) needed.add(g.name);
+    for (const g of groups || []) if ((g.roles || []).length) needed.add(g.name);
     const members = {};
-    for (const name of needed) members[name] = await all(`${b}/groups/${encodeURIComponent(name)}/users`);
+    for (const name of needed) members[name] = await all(`${b}/groups/${encodeURIComponent(name)}/users`).catch(e => (e.status == 401 || e.status == 403) ? [] : Promise.reject(e));
 
     // Which servers each active server rule matches, ignoring group membership.
     const key = (pid, rule) => `${pid}::${rule}`;
     const rules = new Map();
-    for (const p of activePolicies) for (const r of (p.rules || []).filter(r => r.resource_type == 'server_based_resource'))
+    for (const p of activePolicies) for (const r of (p.rules || []).filter(r => serverSelectors(r).length))
       rules.set(key(p.id, r.name), {policy: p.name, rule: r.name, matched: 0, unknown: 0});
     const uncovered = [];
-    for (const s of servers) {
+    for (const s of d.access ? servers : []) {
       let covered = false;
       for (const x of evaluateServer(s, d.access, []).results) {
         const k = rules.get(key(x.policyId, x.rule));
@@ -620,13 +1017,13 @@
       }
       if (!covered) uncovered.push(s);
     }
-    healthCache = {team: team(), servers, groups, serviceUsers, members, policies: d.access.policies, activePolicies,
+    healthCache = {team: team(), servers, groups, serviceUsers, members, policies: d.access ? d.access.policies : null, activePolicies,
       rules: [...rules.values()], uncovered, at: new Date()};
     return healthCache;
   }
 
   function healthFindings(h) {
-    const inactive = h.policies.filter(p => !p.active);
+    const inactive = (h.policies || []).filter(p => !p.active);
     const noMatch = h.rules.filter(r => !r.matched && !r.unknown);
     const unchecked = h.rules.filter(r => !r.matched && r.unknown);
     const emptyGroups = new Map();
@@ -649,7 +1046,7 @@
     const behind = latest ? h.servers.filter(s => s.sftd_version && cmpVer(s.sftd_version, latest) < 0) : [];
     const states = {};
     for (const s of h.servers) states[String(s.state || 'unknown').toLowerCase()] = (states[String(s.state || 'unknown').toLowerCase()] || 0) + 1;
-    const adminGroups = h.groups.filter(g => (g.roles || []).length).map(g => ({g, people: h.members[g.name] || []}));
+    const adminGroups = (h.groups || []).filter(g => (g.roles || []).length).map(g => ({g, people: h.members[g.name] || []}));
     const serviceAdmins = (h.serviceUsers || []).filter(u => grantText(u.role_grants));
     return {inactive, noMatch, unchecked, emptyGroups, nobody, stale, versions, latest, behind, states, adminGroups, serviceAdmins};
   }
@@ -662,7 +1059,7 @@
     const sec = (title, count, body, open) => `<details ${open ? 'open' : ''}><summary>${esc(title)} <span class="n">${count}</span></summary>${body}</details>`;
     const policyIssues = f.inactive.length + f.noMatch.length + f.nobody.length + f.emptyGroups.size + h.uncovered.length;
 
-    const policySection = `
+    const policySection = !h.policies ? '' : `
       <div class="hhead"><h3>Policies <span class="n">${policyIssues ? `${policyIssues} to review` : 'no issues found'}</span></h3><button class="mini" data-export="policies">Export CSV</button></div>
       ${sec('Inactive policies', f.inactive.length, f.inactive.length ? f.inactive.map(p => `<span class="item">${esc(p.name)}</span>`).join('') : fine('None.'), false)}
       ${sec('Server rules that match no servers', f.noMatch.length, f.noMatch.length
@@ -696,6 +1093,7 @@
 
     const adminSection = `
       <div class="hhead"><h3>Admin roles <span class="n">${f.adminGroups.length} group${f.adminGroups.length == 1 ? '' : 's'}${h.serviceUsers ? `, ${f.serviceAdmins.length} service user${f.serviceAdmins.length == 1 ? '' : 's'}` : ''}</span></h3><button class="mini" data-export="admins">Export CSV</button></div>
+      ${h.groups === null ? '<p class="hnote">Your account can\'t list groups.</p>' : ''}
       ${f.adminGroups.map(({g, people}) => {
         const inactive = people.filter(u => !isActiveStatus(u.status));
         return sec(`${g.name}: ${(g.roles || []).join(', ')}`, people.length,
@@ -715,7 +1113,7 @@
     const h = healthCache;
     if (!h) return;
     const f = healthFindings(h), at = h.at.toISOString(), day = at.slice(0, 10);
-    if (kind == 'policies') {
+    if (kind == 'policies' && h.policies) {
       const rows = [
         ...f.inactive.map(p => ['inactive_policy', p.name, '', '']),
         ...f.noMatch.map(r => ['rule_matches_no_servers', r.policy, r.rule, '']),
@@ -727,12 +1125,13 @@
       downloadCsv(`OPA policy health - ${team()} - ${day}.csv`, ['finding', 'policy', 'rule', 'subject', 'checked_at'], rows);
     }
     if (kind == 'servers') {
-      const uncovered = new Set(h.uncovered.map(s => s.id));
+      // The coverage column comes from policies, so it is only included for security admins.
+      const uncovered = new Set(h.uncovered.map(s => s.id)), withPolicies = !!h.policies;
       downloadCsv(`OPA server health - ${team()} - ${day}.csv`,
-        ['server', 'server_id', 'project', 'os', 'state', 'last_seen', 'days_since_seen', 'agent_version', 'behind_latest', 'covered_by_active_policy', 'checked_at'],
+        ['server', 'server_id', 'project', 'os', 'state', 'last_seen', 'days_since_seen', 'agent_version', 'behind_latest', ...(withPolicies ? ['covered_by_active_policy'] : []), 'checked_at'],
         h.servers.map(s => { const d = daysSince(s.last_seen); return [s.hostname, s.id, s.project_name, s.os || s.os_type, s.state,
           d === null ? '' : s.last_seen, d === null ? 'never' : d, s.sftd_version, f.latest && s.sftd_version && cmpVer(s.sftd_version, f.latest) < 0 ? 'yes' : 'no',
-          uncovered.has(s.id) ? 'no' : 'yes', at]; }));
+          ...(withPolicies ? [uncovered.has(s.id) ? 'no' : 'yes'] : []), at]; }));
     }
     if (kind == 'admins') {
       const rows = [];
@@ -908,29 +1307,42 @@
     .warn { background: #fbf1dc; color: #6b4500; padding: 8px 10px; border-radius: 4px; margin: 0 0 12px; }
     details > summary { font-size: 13px; }
     .client { padding: 5px 0 5px 10px; border-left: 3px solid #c9d1dc; margin: 4px 0; }
-    .client.ACTIVE { border-color: #1f7a4d; } .client.PENDING { border-color: #b7791f; }`;
+    .client.ACTIVE { border-color: #1f7a4d; } .client.PENDING { border-color: #b7791f; }
+    .sum { display: none; }
+    .panel.dock-inline .sum { display: block; }
+    .panel.dock-inline .body > .answer { display: none; }
+    footer.empty .foot-text { display: none; } .panel:not(.fallback) footer.empty { display: none; }
+    .dock-inline .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0 24px; align-items: start; }` + INLINE_CSS;
 
-  const userView = {host: null, root: null, lastUser: null, dismissed: null, renderId: 0, collapsed: false, by: 'project', result: null};
+  const userView = {host: null, root: null, lastUser: null, dismissed: null, renderId: 0, collapsed: false, by: 'project', result: null, name: '', dock: null};
+  const USER_DOCKS = [INLINE, ...SIDES];
+  const userDock = () => USER_DOCKS.some(([v]) => v == settings.userDock) ? settings.userDock : 'inline';
 
+  // Security admins get the user's server access; other admins get their enrolled clients only; others get nothing.
   async function userAccess(userKey) {
     const d = await policyData();
-    if (!d.access) return {noPolicyAccess: true};
+    if (!d.access && !d.isAdmin) return {nothing: true};
     const byId = new RegExp(`^${UUID}$`).test(userKey);
-    const user = (await get(byId ? `${base()}/users_by_id/${encodeURIComponent(userKey)}` : `${base()}/users/${encodeURIComponent(userKey)}`)).body;
+    let user;
+    try { user = (await get(byId ? `${base()}/users_by_id/${encodeURIComponent(userKey)}` : `${base()}/users/${encodeURIComponent(userKey)}`)).body; }
+    catch (e) { if ((e.status == 401 || e.status == 403) && !d.access) return {nothing: true}; throw e; }
     const [groups, servers, clientsResult] = await Promise.all([
-      all(`${base()}/users/${encodeURIComponent(user.name)}/groups`), serverList(),
+      d.access ? all(`${base()}/users/${encodeURIComponent(user.name)}/groups`) : null, d.access ? serverList() : null,
       // all=true lets admins list another user's clients; filter on user_name as well in case the API ignores username
       all(`${base()}/clients?all=true&username=${encodeURIComponent(user.name)}&count=200`)
         .then(list => ({list: list.filter(c => c.user_name == user.name)}))
         .catch(e => ({error: e.status == 403 || e.status == 401 ? "Your account can't list this user's clients." : e.message}))
     ]);
-    const rows = [];
-    for (const s of servers) {
-      const grants = evaluateServer(s, d.access, groups).results.filter(x => x.status == 'grants_you');
-      if (grants.length) rows.push({server: s, kind: grants.some(g => !g.needsRequest) ? 'standing' : 'request', grants});
+    let rows = null;
+    if (d.access) {
+      rows = [];
+      for (const s of servers) {
+        const grants = evaluateServer(s, d.access, groups).results.filter(x => x.status == 'grants_you');
+        if (grants.length) rows.push({server: s, kind: grants.some(g => !g.needsRequest) ? 'standing' : 'request', grants});
+      }
+      rows.sort((a, b) => a.server.hostname.localeCompare(b.server.hostname, undefined, {numeric: true}));
     }
-    rows.sort((a, b) => a.server.hostname.localeCompare(b.server.hostname, undefined, {numeric: true}));
-    return {user, groups, rows, total: servers.length, clients: clientsResult, evaluatedAt: new Date()};
+    return {user, groups, rows, total: servers ? servers.length : 0, clients: clientsResult, evaluatedAt: new Date()};
   }
 
   const userGroupKey = s => userView.by == 'os' ? (cap(s.os_type) || 'Unknown type')
@@ -951,7 +1363,7 @@
       ${names.map(n => `<p class="grp">${esc(n)} <span class="muted">${groups[n].length}</span></p>${groups[n].map(userRowHtml).join('')}`).join('')}</details>`;
   }
 
-  function clientsHtml(r) {
+  function clientsHtml(r, closed) {
     const c = r.clients;
     if (c.error) return `<details><summary>Enrolled clients</summary><p class="muted">${esc(c.error)}</p></details>`;
     const live = c.list.filter(x => x.state != 'DELETED'), removed = c.list.length - live.length;
@@ -962,7 +1374,7 @@
     const warn = status && status != 'ACTIVE' && activeCount
       ? `<p class="warn">${activeCount} client${activeCount == 1 ? ' is' : 's are'} still active for this ${esc(status.toLowerCase())} user. Consider revoking ${activeCount == 1 ? 'it' : 'them'} in the console.</p>` : '';
     const label = {ACTIVE: 'Active', PENDING: 'Waiting for approval'};
-    return `<details ${live.length && live.length <= 10 ? 'open' : ''}><summary>Enrolled clients (${live.length})</summary>${warn}
+    return `<details ${warn || (!closed && live.length && live.length <= 10) ? 'open' : ''}><summary>Enrolled clients (${live.length})</summary>${warn}
       ${live.length ? live.map(x => `<div class="client ${esc(x.state)}"><span class="host">${esc(x.hostname || 'Unnamed device')}</span>
         <span class="via">${esc([x.os, label[x.state] || cap(String(x.state || 'unknown state').toLowerCase()), x.encrypted ? 'encrypted' : 'not encrypted', x.description].filter(Boolean).join(', '))}</span></div>`).join('')
         : `<p class="muted">No enrolled clients.</p>`}
@@ -980,18 +1392,19 @@
   }
 
   function mountUserPanel() {
-    if (userView.host && document.body.contains(userView.host)) return;
+    if (userView.host) return;
     userView.host = document.createElement('div');
     userView.host.id = 'opa-optics-user';
+    userView.host.style.display = 'block';
     userView.root = userView.host.attachShadow({mode: 'open'});
-    userView.root.innerHTML = `<style>${USER_CSS}</style><section class="panel${settings.side == 'left' ? ' left' : ''}${userView.collapsed ? ' collapsed' : ''}" role="complementary" aria-label="Server access for this user">
-      <header><h2>Server access</h2>
-        ${posSelect('side', SIDES)}
+    userView.root.innerHTML = `<style>${USER_CSS}</style><section class="panel" role="complementary" aria-label="OPA Optics: server access for this user">
+      <header><span class="chip">OPA Optics</span><h2>Server access</h2><span class="sum" aria-live="polite"></span>
+        ${posSelect('userDock', USER_DOCKS)}
         <button data-act="refresh" title="Reload policies, groups and servers">Refresh</button>
-        <button data-act="collapse" aria-expanded="${!userView.collapsed}" title="Collapse">${userView.collapsed ? '+' : '–'}</button>
-        <button data-act="close" title="Close">×</button></header>
+        <button data-act="collapse" aria-expanded="true" title="Collapse">–</button>
+        <button data-act="close" title="Close" aria-label="Close">×</button></header>
       <div class="body"></div>
-      <footer>Server access is worked out from policy data, not Okta's own check. Server rules only; secret folders and directory accounts aren't included.</footer></section>`;
+      <footer><span class="foot-text">Server access is worked out from policy data, not Okta's own check. Server and Active Directory account rules; secret folder rules aren't included.</span> <span class="fallback-note">The username wasn't found on this page, so this shows as a panel.</span></footer></section>`;
     userView.root.addEventListener('click', e => {
       const btn = e.target.closest('button'), act = btn?.dataset.act;
       if (act == 'close') { userView.host.remove(); userView.lastUser = null; userView.dismissed = userKeyFromUrl(); }
@@ -1004,34 +1417,61 @@
       if (act == 'export' && userView.result) exportUserCsv(userView.result);
     });
     userView.root.addEventListener('change', e => {
-      if (e.target.dataset.set == 'side') {
-        settings.side = e.target.value; saveSettings();
-        userView.root.querySelector('.panel').classList.toggle('left', settings.side == 'left');
-        return;
-      }
+      if (e.target.dataset.set == 'userDock') { settings.userDock = e.target.value; saveSettings(); placeUser(); return; }
       if (e.target.dataset.set == 'by') { userView.by = e.target.value; drawUser(); }
     });
-    document.body.appendChild(userView.host);
+  }
+
+  function placeUser() {
+    if (!userView.host || !userView.result) return;
+    const wanted = userDock();
+    const used = positionView(userView, wanted, userView.name, settings.side == 'left' ? 'left' : 'right');
+    if (!used || used == 'waiting') return;
+    const changed = used != userView.dock;
+    userView.dock = used;
+    const el = userView.root.querySelector('.panel');
+    el.classList.remove('dock-inline', 'dock-right', 'dock-left', 'left');
+    el.classList.add(`dock-${used}`);
+    if (used == 'left') el.classList.add('left');
+    el.classList.toggle('fallback', wanted == 'inline' && used != 'inline');
+    userView.root.querySelector('select.pos').value = wanted;
+    if (changed && userView.result.user) drawUser(); // inline starts with the server lists closed
     applyLayout();
   }
 
   function drawUser() {
-    const r = userView.result, body = userView.root.querySelector('.body');
-    const standing = r.rows.filter(x => x.kind == 'standing'), request = r.rows.filter(x => x.kind == 'request');
+    const r = userView.result, body = userView.root.querySelector('.body'), sum = userView.root.querySelector('.sum');
+    const inline = userView.dock == 'inline';
     const status = String(r.user.status || '').toUpperCase();
+    const statusWarn = status && status != 'ACTIVE' ? `<p class="warn">This user is ${esc(status.toLowerCase())}. Okta blocks their sign-in${r.rows ? ", so this access can't be used, but their groups still grant it on paper" : ''}.</p>` : '';
+    userView.root.querySelector('.panel').classList.toggle('yes', !!(r.rows && r.rows.length));
+    if (!r.rows) {
+      // Admins without the security admin role: enrolled clients only.
+      userView.root.querySelector('h2').textContent = `Enrolled clients for ${r.user.name}`;
+      const live = r.clients.list ? r.clients.list.filter(x => x.state != 'DELETED').length : null;
+      sum.className = 'sum';
+      sum.innerHTML = live === null ? '' : `<span class="pill">Clients</span> ${live} enrolled client${live == 1 ? '' : 's'}.`;
+      userView.root.querySelector('footer').classList.add('empty');
+      body.innerHTML = `${statusWarn}${clientsHtml(r)}`;
+      return;
+    }
+    userView.root.querySelector('footer').classList.remove('empty');
+    const standing = r.rows.filter(x => x.kind == 'standing'), request = r.rows.filter(x => x.kind == 'request');
     userView.root.querySelector('h2').textContent = `Server access for ${r.user.name}`;
-    const summary = !r.rows.length ? `<p class="answer no">No policy gives ${esc(r.user.name)} access to any of the ${r.total} servers.</p>`
-      : !standing.length ? `<p class="answer yes">Can request access to ${request.length} of ${r.total} servers, with no standing access.</p>`
-      : `<p class="answer yes">Can connect to ${standing.length} of ${r.total} servers${request.length ? `, and can request access to ${request.length} more` : ''}.</p>`;
-    body.innerHTML = `${summary}
+    const text = !r.rows.length ? `No policy gives ${r.user.name} access to any of the ${r.total} servers.`
+      : !standing.length ? `Can request access to ${request.length} of ${r.total} servers, with no standing access.`
+      : `Can connect to ${standing.length} of ${r.total} servers${request.length ? `, and can request access to ${request.length} more` : ''}.`;
+    sum.className = `sum ${!r.rows.length ? 'no' : standing.length ? 'yes' : 'yes req'}`;
+    sum.innerHTML = `<span class="pill">${!r.rows.length ? 'No access' : standing.length ? 'Standing access' : 'On request only'}</span> ${esc(text)}`;
+    body.innerHTML = `<p class="answer ${r.rows.length ? 'yes' : 'no'}">${esc(text)}</p>
       <p class="context">In ${r.groups.length} group${r.groups.length == 1 ? '' : 's'}: ${esc(r.groups.map(g => g.name).join(', ') || 'none')}.</p>
-      ${status && status != 'ACTIVE' ? `<p class="warn">This user is ${esc(status.toLowerCase())}. Okta blocks their sign-in, so this access can't be used, but their groups still grant it on paper.</p>` : ''}
+      ${statusWarn}
       ${r.rows.length ? `<div class="controls"><label class="muted">Group by <select data-set="by">
           <option value="project">Project</option><option value="os">Server type</option><option value="prefix">Name prefix</option></select></label>
         <button class="export" data-act="export" title="Download every grant as a CSV file">Export CSV</button></div>` : ''}
-      ${userSectionHtml('Standing access', standing, true)}
-      ${userSectionHtml('Needs an approved request', request, standing.length < 15)}
-      ${clientsHtml(r)}`;
+      <div class="split"><div>${userSectionHtml('Standing access', standing, !inline)}
+      ${userSectionHtml('Needs an approved request', request, !inline && standing.length < 15)}</div>
+      <div>${clientsHtml(r, inline)}</div></div>`;
     const sel = body.querySelector('select[data-set=by]');
     if (sel) sel.value = userView.by;
   }
@@ -1039,23 +1479,63 @@
   async function renderUser(userKey, force) {
     if (!userKey || userKey === userView.dismissed) return;
     if (userKey === userView.lastUser && !force) return;
+    if (userKey !== userView.lastUser) { userView.host?.remove(); userView.result = null; }
     userView.lastUser = userKey;
-    mountUserPanel();
-    const body = userView.root.querySelector('.body');
     const id = ++userView.renderId;
-    body.innerHTML = `<p class="muted">Checking this user's access…</p>`;
     try {
       const r = await userAccess(userKey);
       if (id !== userView.renderId) return;
-      if (r.noPolicyAccess) {
-        userView.result = null;
-        body.innerHTML = `<p class="muted">Your account can't read security policies, so this user's access can't be listed here.</p>`;
-        return;
-      }
-      userView.result = r;
+      if (r.nothing) { userView.host?.remove(); userView.result = null; return; }
+      mountUserPanel();
+      userView.result = r; userView.name = r.user.name; userView.dock = null; userView.missSince = 0;
+      placeUser();
       drawUser();
     } catch (e) {
-      if (id === userView.renderId) body.innerHTML = `<p class="err">${esc(e.status == 404 ? 'User not found. The page may use an identifier this tool does not recognise.' : e.message)}</p>`;
+      if (id !== userView.renderId) return;
+      mountUserPanel();
+      userView.result = {error: true}; userView.name = new RegExp(`^${UUID}$`).test(userKey) ? '' : userKey;
+      userView.root.querySelector('.sum').textContent = "Couldn't check this user.";
+      userView.root.querySelector('.body').innerHTML = `<p class="err">${esc(e.status == 404 ? 'User not found. The page may use an identifier this tool does not recognise.' : e.message)}</p>`;
+      placeUser();
+    }
+  }
+
+  // =====================================================================
+  // Feature 6: access badges next to server names in the console's own lists (security admins)
+  // =====================================================================
+  // A small badge is added inside any table cell whose text is exactly a known server's hostname. Nothing else in
+  // the cell is touched. If the console redraws the cell, the badge is added again on the next check.
+  let badgeData = null, badgeLoading = null;
+  const BADGE = {connect: ['Connect', '#15623a', '#dff0e6'], request: ['Request', '#6e4609', '#f8ead0'], none: ['No access', '#3f4857', '#e9ecf0']};
+  const CELLS = 'td, [role=cell], [role=gridcell]';
+  function loadBadgeData() {
+    if ((badgeData && badgeData.team == team()) || badgeLoading) return;
+    const t = team();
+    badgeLoading = policyData().then(async d => {
+      const map = new Map();
+      if (d.access) for (const s of await serverList()) if (s.hostname) map.set(String(s.hostname).trim().toLowerCase(), accessSummary(s, d.access));
+      if (team() == t) badgeData = {team: t, map, enabled: !!d.access};
+    }).catch(() => { if (team() == t) badgeData = {team: t, map: new Map(), enabled: false}; })
+      .finally(() => { badgeLoading = null; });
+  }
+  function applyBadges() {
+    const on = settings.listBadges && badgeData && badgeData.team == team() && badgeData.enabled && badgeData.map.size;
+    if (!on) { document.querySelectorAll('[data-opa-optics-badge]').forEach(b => b.remove()); return; }
+    for (const cell of document.querySelectorAll(CELLS)) {
+      if (cell.textContent.length > 300) continue;
+      const badge = [...cell.children].find(c => c.hasAttribute('data-opa-optics-badge'));
+      const text = [...cell.childNodes].filter(n => n !== badge).map(n => n.textContent).join('').trim().toLowerCase();
+      const kind = badgeData.map.get(text);
+      if (!kind) { badge?.remove(); continue; }
+      if (badge && badge.getAttribute('data-opa-optics-badge') == kind) continue;
+      badge?.remove();
+      const [label, fg, bg] = BADGE[kind];
+      const b = document.createElement('span');
+      b.setAttribute('data-opa-optics-badge', kind);
+      b.textContent = label;
+      b.title = "OPA Optics: your access, worked out from policy data, not Okta's own check";
+      b.style.cssText = `display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;font:600 12px/1.6 ${FONT};color:${fg};background:${bg};vertical-align:middle;white-space:nowrap;`;
+      cell.appendChild(b);
     }
   }
 
@@ -1067,8 +1547,8 @@
     if (!team()) return;
     const id = serverIdFromUrl();
     if (panel.dismissed && id !== panel.dismissed) panel.dismissed = null; // closing hides the panel until you move to another server
-    if (id) renderPanel(id);
-    else if (panel.host) { panel.host.remove(); panel.lastServer = null; }
+    if (id) { renderPanel(id); if (id === panel.lastServer && panel.server) placePanel(); }
+    else if (panel.host) { panel.host.remove(); panel.lastServer = null; panel.server = null; }
     if (onHome()) {
       const arriving = !drawer.wasHome || !drawer.host || !document.body.contains(drawer.host);
       mountDrawer();
@@ -1080,13 +1560,34 @@
     }
     const userKey = userKeyFromUrl();
     if (userView.dismissed && userKey !== userView.dismissed) userView.dismissed = null;
-    if (userKey) renderUser(userKey);
-    else if (userView.host) { userView.host.remove(); userView.lastUser = null; }
+    if (userKey) { renderUser(userKey); if (userKey === userView.lastUser && userView.result) placeUser(); }
+    else if (userView.host) { userView.host.remove(); userView.lastUser = null; userView.result = null; }
+    if (settings.listBadges && document.querySelector(CELLS)) loadBadgeData();
+    applyBadges();
     applyLayout(); // the console's menu can be opened, closed or resized
   }
+  // If the console redraws the part of the page holding an inline view, put the view back straight away
+  // rather than waiting for the next check.
+  let redrawQueued = false;
+  const redraws = new MutationObserver(() => {
+    if (redrawQueued) return;
+    const lost = (panel.server && panel.lastServer && panel.dock == 'inline' && !panel.host?.isConnected)
+      || (userView.result && userView.lastUser && userView.dock == 'inline' && !userView.host?.isConnected);
+    if (!lost) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => {
+      redrawQueued = false;
+      if (panel.server && panel.lastServer && serverIdFromUrl() === panel.lastServer) placePanel();
+      if (userView.result && userView.lastUser && userKeyFromUrl() === userView.lastUser) placeUser();
+    });
+  });
   window.opaOptics = {
-    start() { if (!timer) timer = setInterval(tick, 1000); tick(); },
-    stop() { clearInterval(timer); timer = null; panel.host?.remove(); drawer.host?.remove(); userView.host?.remove(); panel.lastServer = null; userView.lastUser = null; drawer.open = false; },
+    start() { if (!timer) { timer = setInterval(tick, 1000); redraws.observe(document.body, {childList: true, subtree: true}); } tick(); },
+    stop() {
+      clearInterval(timer); timer = null; redraws.disconnect();
+      panel.host?.remove(); drawer.host?.remove(); userView.host?.remove(); document.querySelectorAll('[data-opa-optics-badge]').forEach(b => b.remove());
+      panel.lastServer = null; panel.server = null; userView.lastUser = null; userView.result = null; drawer.open = false;
+    },
     refresh() { clearCaches(); drawer.data = null; panel.lastServer = null; userView.lastUser = null; tick(); }
   };
   window.opaOptics.start();

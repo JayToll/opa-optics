@@ -2,6 +2,19 @@
 
 All notable changes to OPA Optics. Versions follow the `@version` number in `opa-optics.user.js`.
 
+## 1.6.0 (30 November 2026)
+
+- Server and user views now sit inside the console's page, under the server or user name, instead of floating over it. **In the page** is a new Position option and the new default; anyone using the default bottom banner is moved to it once. If the name isn't found on the page, the view shows as a panel and says so.
+- Server pages: **Check another user** shows whether any named user has access to the server, through which rule and group.
+- Server pages: **Who has access** lists every active rule covering the server, its groups and their members, with a CSV export for server access reviews. Click a name to check that person. Rules that might cover the server but couldn't be fully checked are listed under **Might also have access**.
+- **Active Directory account rules are now evaluated.** Rules that name servers for Active Directory account RDP or SSH, by name or by label, count towards access, with the accounts, privileges (including the local group the account is added to) and conditions shown.
+- **More system labels.** `system.canonical_name`, `system.os`, `system.cloud_provider` and the AWS and GCP labels are now worked out from server details, with cloud details read from the admin server list. Rules on `system.azure_location` show as couldn't check.
+- A rule with several server selections now shows once, matching if any selection matches.
+- Access badges (**Connect**, **Request**, **No access**) next to server names in the console's own tables. Can be turned off in the Grouped servers list.
+- Policy detail is now shown only to users holding the security admin role. Roles are read from the user's groups; other users don't request security policies at all, and if roles can't be read, policy detail stays hidden. Change `POLICY_VIEWER_ROLES` in the script to widen it.
+- Health and Licence tabs are shown to all admin roles. The Health tab's policy checks, and the coverage column in its server export, are for security admins only.
+- User pages for admins who aren't security admins show enrolled clients only.
+
 ## 1.5.2 (10 November 2026)
 
 - The server page banner now starts where the console's left-hand menu ends, so it no longer covers the menu.
