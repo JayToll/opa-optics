@@ -54,8 +54,10 @@
  *     assignments decide who can read policies through the API.
  *   - CSV exports contain usernames, server names and access details. Cells that start with =, +, - or @ are
  *     prefixed with an apostrophe so spreadsheet programs don't treat them as formulas.
- *   - Access results are reconstructed from policy data, not Okta's own evaluation. System labels are derived
- *     from server fields (system.os_type from os_type, system.hostname from hostname).
+ *   - Access results are reconstructed from policy data, not Okta's own evaluation. Server rules and Active
+ *     Directory account rules (RDP and SSH servers) are evaluated. System labels are derived from server fields
+ *     (hostname, canonical name, OS, OS type, cloud provider and AWS or GCP details); cloud details are read from
+ *     /all_servers. Rules on labels that can't be derived (system.azure_location) show as "might also have access".
  *   - Saves display choices (grouping, positions) in this site's localStorage under "opa-optics.grouped", and the
  *     number of resource units bought (per team) under "opa-optics.licence".
  *   - Relies on an undocumented cookie name and console URL structure, which Okta may change without notice.
@@ -262,9 +264,27 @@
   }
   async function serverList() {
     if (serverCache && serverCache.team == team()) return serverCache.servers;
-    const servers = (await all(`${base()}/servers?count=200`)).filter(s => !s.deleted_at || s.deleted_at.startsWith('0001'));
+    let servers = (await all(`${base()}/servers?count=200`)).filter(s => !s.deleted_at || s.deleted_at.startsWith('0001'));
+    if ((await policyData()).access) servers = await withCloudDetails(servers);
     serverCache = {team: team(), servers};
     return servers;
+  }
+  // Records from /servers can lack the cloud details that system labels such as system.cloud_provider come from.
+  // /all_servers (an admin endpoint) has them, so security admins merge them in by server ID. If it's refused or
+  // missing, the records are used as they are and rules on those labels show as "couldn't check".
+  async function withCloudDetails(servers, ids) {
+    let extra;
+    try { extra = await all(`${base()}/all_servers${ids ? '?' + ids.map(id => `id=${encodeURIComponent(id)}`).join('&') : ''}`); }
+    catch { return servers; }
+    const byId = new Map(extra.map(x => [x.id, x]));
+    return servers.map(s => {
+      const x = byId.get(s.id);
+      if (!x) return s;
+      const m = {...s, labels: {...(x.labels || {}), ...(s.labels || {})}};
+      for (const k of ['cloud_provider', 'instance_details', 'canonical_name', 'os', 'os_type'])
+        if ((m[k] === undefined || m[k] === null || m[k] === '') && k in x) m[k] = x[k];
+      return m;
+    });
   }
   const clearCaches = () => { policyCache = null; policyPromise = null; serverCache = null; healthCache = null; licenceCache = null; memberCache = {}; badgeData = null; };
 
@@ -276,45 +296,112 @@
   };
   const CONDITION = {access_request: 'Needs an approved access request', gateway: 'Connects through a gateway', mfa: 'Needs MFA'};
 
-  // Returns one result per server-rule selector. status: grants_you | grants_others | no_match | other_rg | inactive | unknown
+  // System labels Okta creates for every server (listed in Okta's server agent documentation), worked out from the
+  // server's own details. null means the server is known not to have the label. A label that can't be worked out
+  // (system.azure_location: Azure details aren't in the server data) is left out, so rules using it show as
+  // "couldn't check" rather than as not matching.
+  function systemLabels(server) {
+    const d = {}, set = (k, v) => { if (v !== undefined && v !== null && v !== '') d[k] = String(v).toLowerCase(); };
+    set('system.hostname', server.hostname);
+    set('system.canonical_name', server.canonical_name);
+    set('system.os', server.os);
+    set('system.os_type', server.os_type);
+    if ('cloud_provider' in server) {
+      const cp = String(server.cloud_provider || '').toLowerCase(), i = server.instance_details || {};
+      d['system.cloud_provider'] = cp || null;
+      if (cp == 'aws') { set('system.aws_account_id', i.account_id); set('system.aws_availability_zone', i.availability_zone); }
+      else d['system.aws_account_id'] = d['system.aws_availability_zone'] = null;
+      if (cp == 'gce') set('system.gcp_project_id', i.project_id); else d['system.gcp_project_id'] = null;
+      if (cp != 'azure') d['system.azure_location'] = null;
+    }
+    return d;
+  }
+
+  // The parts of a rule that pick servers. Server rules pick servers directly. Active Directory account rules name
+  // the servers their accounts can be used on: for RDP (servers) and for SSH (ssh_servers), by name or by label.
+  function serverSelectors(r) {
+    if (r.resource_type == 'server_based_resource') return (r.resource_selector?.selectors || []).map(s => ({s, via: 'server'}));
+    if (r.resource_type != 'active_directory_based_resource') return [];
+    const out = [];
+    for (const c of r.resource_selector?.selectors || []) {
+      const ad = c.selector || {};
+      for (const s of ad.servers?.selectors || []) out.push({s, via: 'ad_rdp', ad});
+      for (const s of ad.ssh_servers?.selectors || []) out.push({s, via: 'ad_ssh', ad});
+    }
+    return out;
+  }
+  function matchSelector(s, server, stored, derived) {
+    let derivedUsed = false, unknown = false;
+    if (s.selector_type == 'server_label') {
+      const parts = Object.entries(s.selector?.server_selector?.labels || {}).map(([k, v]) => {
+        if (stored[k] === v) return {ok: true, text: `${k} = ${v}`};
+        if (k in derived) return derived[k] !== null && derived[k] == String(v).toLowerCase()
+          ? (derivedUsed = true, {ok: true, text: `${k} = ${v} (from the server's details)`})
+          : {ok: false, text: `${k} = ${v}`};
+        if (k.startsWith('system.')) { unknown = true; return {ok: false, text: `${k} = ${v} (couldn't check this label)`}; }
+        return {ok: false, text: `${k} = ${v}`};
+      });
+      return {match: parts.length > 0 && parts.every(x => x.ok), unknown, derivedUsed, how: parts.map(x => x.text).join(', ')};
+    }
+    if (['individual_server', 'individual_server_account'].includes(s.selector_type))
+      return {match: s.selector?.server?.id == server.id, how: `Named server${s.selector?.username ? `, account ${s.selector.username}` : ''}`};
+    return {match: false, unknown: true, how: `Selector type ${s.selector_type} not checked`};
+  }
+  // Which Active Directory accounts a rule covers, in words.
+  function adAccounts(ad) {
+    const out = [], ia = ad.individual_accounts, sa = ad.shared_accounts;
+    if (ia) out.push(`individual accounts${ia.by_condition?.value ? ` matching ${ia.by_condition.value}` : ''}${ia.by_domain?.length ? ` in ${ia.by_domain.join(', ')}` : ''}`);
+    if (sa) {
+      const names = [...(sa.specific_accounts || []).map(a => a.account_name || a.account_sid), ...(sa.by_matching_names || [])];
+      out.push(`shared accounts${names.length ? `: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}` : ''}${sa.by_domain?.length ? ` in ${sa.by_domain.join(', ')}` : ''}`);
+    }
+    return out.join('; ');
+  }
+  // Privileges that apply on this server. For Active Directory account rules, RDP applies to the servers picked for
+  // RDP and SSH to those picked for SSH; reveal and rotate apply to the accounts wherever they are used.
+  function privilegesFor(r, vias) {
+    const on = (x, t) => x.privilege_type == t && x.privilege_value?.[t] !== false;
+    const list = [];
+    for (const x of r.privileges || []) {
+      if (r.resource_type != 'active_directory_based_resource') { list.push(PRIVILEGE[x.privilege_type] || x.privilege_type); continue; }
+      const v = x.privilege_value || {};
+      if (on(x, 'password_checkout_rdp') && vias.has('ad_rdp'))
+        list.push(`RDP with a checked-out Active Directory account${v.admin_level_permissions ? ', added to local Administrators' : v.remote_access_permissions ? ', added to Remote Desktop Users' : ''}`);
+      else if (on(x, 'password_checkout_ssh') && vias.has('ad_ssh')) list.push('SSH with a checked-out Active Directory account');
+      else if (on(x, 'reveal_password')) list.push('Reveal the account password');
+      else if (on(x, 'rotate_password')) list.push('Rotate the account password');
+    }
+    return list;
+  }
+
+  // Returns one result per rule that picks servers. A rule matches if any of its server selections matches.
+  // status: grants_you | grants_others | no_match | other_rg | inactive | unknown
   function evaluateServer(server, access, groups = access.myGroups) {
     const rg = access.projectToRg[server.project_id];
-    const stored = server.labels || {};
-    const derived = {};
-    if (server.os_type) derived['system.os_type'] = String(server.os_type).toLowerCase();
-    if (server.hostname) derived['system.hostname'] = String(server.hostname).toLowerCase();
+    const stored = server.labels || {}, derived = systemLabels(server);
     const inMyGroups = g => groups.some(m => m.id == g.id || m.name == g.name);
     const results = [];
     for (const p of access.policies) {
       const rgOk = !p.resource_group || p.resource_group.id == rg?.id;
       const groups = p.principals?.user_groups || [];
       const mine = groups.filter(inMyGroups).map(g => g.name);
-      for (const r of (p.rules || []).filter(r => r.resource_type == 'server_based_resource')) {
-        for (const s of r.resource_selector?.selectors || []) {
-          let match = false, how = '', derivedUsed = false, unknown = false;
-          if (s.selector_type == 'server_label') {
-            const parts = Object.entries(s.selector?.server_selector?.labels || {}).map(([k, v]) => {
-              if (stored[k] === v) return {ok: true, text: `${k} = ${v}`};
-              if (k in derived) return derived[k] == String(v).toLowerCase()
-                ? (derivedUsed = true, {ok: true, text: `${k} = ${v} (from the server's details)`})
-                : {ok: false, text: `${k} = ${v}`};
-              if (k.startsWith('system.')) { unknown = true; return {ok: false, text: `${k} = ${v} (not checked)`}; }
-              return {ok: false, text: `${k} = ${v}`};
-            });
-            match = parts.every(x => x.ok);
-            how = parts.map(x => x.text).join(', ');
-          } else if (['individual_server', 'individual_server_account'].includes(s.selector_type)) {
-            match = s.selector?.server?.id == server.id;
-            how = `Named server${s.selector?.username ? `, account ${s.selector.username}` : ''}`;
-          } else { unknown = true; how = `Selector type ${s.selector_type} not checked`; }
-          const status = !p.active ? 'inactive' : !rgOk ? 'other_rg' : unknown && !match ? 'unknown'
-            : !match ? 'no_match' : mine.length ? 'grants_you' : 'grants_others';
-          results.push({policyId: p.id, policy: p.name, rule: r.name, status, how, derivedUsed,
-            needsRequest: (r.conditions || []).some(c => c.condition_type == 'access_request'),
-            yourGroups: mine, allGroups: groups.map(g => g.name),
-            privileges: (r.privileges || []).map(x => PRIVILEGE[x.privilege_type] || x.privilege_type),
-            conditions: (r.conditions || []).map(c => CONDITION[c.condition_type] || c.condition_type)});
-        }
+      for (const r of p.rules || []) {
+        const sels = serverSelectors(r);
+        if (!sels.length) continue;
+        const checked = sels.map(x => ({...x, ...matchSelector(x.s, server, stored, derived)}));
+        const hits = checked.filter(x => x.match), match = hits.length > 0, unknown = !match && checked.some(x => x.unknown);
+        const shown = match ? hits : checked;
+        const ad = r.resource_type == 'active_directory_based_resource';
+        const status = !p.active ? 'inactive' : !rgOk ? 'other_rg' : unknown ? 'unknown'
+          : !match ? 'no_match' : mine.length ? 'grants_you' : 'grants_others';
+        results.push({policyId: p.id, policy: p.name, rule: r.name, status, ad,
+          how: [...new Set(shown.map(x => x.how))].join('; ') + (ad ? ` (Active Directory account rule${shown.every(x => x.via == 'ad_ssh') ? ', SSH' : shown.every(x => x.via == 'ad_rdp') ? ', RDP' : ''})` : ''),
+          derivedUsed: hits.some(x => x.derivedUsed),
+          needsRequest: (r.conditions || []).some(c => c.condition_type == 'access_request'),
+          yourGroups: mine, allGroups: groups.map(g => g.name),
+          accounts: ad ? [...new Set(shown.map(x => adAccounts(x.ad)).filter(Boolean))].join('; ') : '',
+          privileges: privilegesFor(r, new Set(shown.map(x => x.via))),
+          conditions: (r.conditions || []).map(c => CONDITION[c.condition_type] || c.condition_type)});
       }
     }
     return {rg, results};
@@ -412,6 +499,7 @@
     .check-result { margin: 4px 0 10px; padding: 8px 10px; border: 1px solid #e3e8ee; border-radius: 6px; background: #fff; }
     .check-result .answer { display: block; font-size: 14px; }
     .warn { background: #fbf1dc; color: #6b4500; padding: 6px 10px; border-radius: 4px; margin: 6px 0; }
+    h3.sub { font-size: 13px; font-weight: 600; margin: 14px 0 4px; }
     .who-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
     .who-head p { flex: 1; margin: 0; }
     .grp { margin: 4px 0 0; } .grp b { font-weight: 600; }
@@ -496,6 +584,7 @@
       <p>Matches on ${esc(x.how)}</p>
       ${x.status == 'grants_you' ? `<p>Through ${who} group${x.yourGroups.length > 1 ? 's' : ''}: ${esc(x.yourGroups.join(', '))}</p>`
         : x.allGroups.length ? `<p>Groups: ${esc(x.allGroups.join(', '))}</p>` : ''}
+      ${x.accounts ? `<p>Active Directory accounts: ${esc(x.accounts)}</p>` : ''}
       <p>${esc(x.privileges.join(', ') || 'No privileges listed')}</p>
       ${x.conditions.length ? `<p class="note">${esc(x.conditions.join('. '))}</p>` : ''}
       ${x.derivedUsed ? `<p class="muted">Matched using a system label derived from the server's details.</p>` : ''}</div>`;
@@ -514,7 +603,7 @@
       if (id !== panel.renderId) return;
       // Policy detail is for security admins only. Everyone else sees nothing on server pages.
       if (!d.access) { panel.host?.remove(); panel.server = null; return; }
-      const server = (await get(`${base()}/servers/${serverId}`)).body;
+      const [server] = await withCloudDetails([(await get(`${base()}/servers/${serverId}`)).body], [serverId]);
       if (id !== panel.renderId) return; // moved to another server while loading
       mountPanel();
       panel.server = server; panel.hostname = server.hostname; panel.who = null; panel.dock = null; panel.missSince = 0;
@@ -575,16 +664,19 @@
       const user = (await get(`${base()}/users/${encodeURIComponent(name)}`)).body;
       const groups = await all(`${base()}/users/${encodeURIComponent(user.name)}/groups`);
       if (panel.server !== server) return;
-      const grants = evaluateServer(server, d.access, groups).results.filter(x => x.status == 'grants_you');
+      const results = evaluateServer(server, d.access, groups).results;
+      const grants = results.filter(x => x.status == 'grants_you');
+      const maybe = results.filter(x => x.status == 'unknown' && x.yourGroups.length);
       const standing = grants.some(x => !x.needsRequest);
       const status = String(user.status || '').toUpperCase();
       const link = `/t/${encodeURIComponent(team())}/users/u/${encodeURIComponent(user.name)}`;
       box.innerHTML = `
-        <p class="answer ${grants.length ? 'yes' : 'no'}">${!grants.length ? `No policy gives ${esc(user.name)} access to this server.`
-          : `${esc(user.name)} can ${standing ? 'connect' : 'request access'} through ${esc(rulesWord(grants.length))}.`}</p>
+        <p class="answer ${grants.length ? 'yes' : 'no'}">${!grants.length ? (maybe.length ? `${esc(user.name)} might have access, through ${esc(rulesWord(maybe.length))} that couldn't be fully checked.` : `No policy gives ${esc(user.name)} access to this server.`)
+          : `${esc(user.name)} can ${standing ? 'connect' : 'request access'} through ${esc(rulesWord(grants.length))}.`}${grants.length && maybe.length ? ` ${maybe.length} more couldn't be fully checked.` : ''}</p>
         <p class="context">In ${groups.length} group${groups.length == 1 ? '' : 's'}: ${esc(groups.map(g => g.name).join(', ') || 'none')}. <a href="${esc(link)}">Open their user page</a></p>
         ${status && status != 'ACTIVE' ? `<p class="warn">This user is ${esc(status.toLowerCase())}. Okta blocks their sign-in, so this access can't be used, but their groups still grant it on paper.</p>` : ''}
-        ${grants.length ? `<div class="grid">${grants.map(x => ruleHtml(x, 'their')).join('')}</div>` : ''}`;
+        ${grants.length ? `<div class="grid">${grants.map(x => ruleHtml(x, 'their')).join('')}</div>` : ''}
+        ${maybe.length ? `<div class="grid">${maybe.map(x => ruleHtml(x, 'their')).join('')}</div>` : ''}`;
     } catch (e) {
       if (panel.server !== server) return;
       box.innerHTML = `<p class="err">${esc(e.status == 404 ? `No user called ${name} in this team.`
@@ -599,18 +691,22 @@
     if (!memberCache[k]) memberCache[k] = all(`${base()}/groups/${encodeURIComponent(name)}/users`).catch(e => { delete memberCache[k]; throw e; });
     return memberCache[k];
   }
-  // Every active rule that matches the server, the groups it names, and their members. Workloads aren't listed.
+  // Every active rule that matches the server, plus rules that might (a label couldn't be checked), the groups
+  // they name, and their members. Workloads aren't listed.
   async function whoHasAccess(server) {
     const d = await policyData();
-    const rules = evaluateServer(server, d.access, []).results.filter(x => x.status == 'grants_others');
+    const results = evaluateServer(server, d.access, []).results;
+    const rules = results.filter(x => x.status == 'grants_others'), maybe = results.filter(x => x.status == 'unknown');
     const members = {};
-    for (const g of uniq(rules.flatMap(x => x.allGroups))) members[g] = await groupMembers(g);
+    for (const g of uniq([...rules, ...maybe].flatMap(x => x.allGroups))) members[g] = await groupMembers(g);
     const people = new Map();
     for (const x of rules) for (const g of x.allGroups) for (const u of members[g] || []) {
       const p = people.get(u.name) || people.set(u.name, {user: u, standing: false, request: false}).get(u.name);
       if (x.needsRequest) p.request = true; else p.standing = true;
     }
-    return {server, rules, members, people: [...people.values()], at: new Date()};
+    const maybePeople = new Map();
+    for (const x of maybe) for (const g of x.allGroups) for (const u of members[g] || []) if (!people.has(u.name)) maybePeople.set(u.name, u);
+    return {server, rules, maybe, members, people: [...people.values()], maybePeople: [...maybePeople.values()], at: new Date()};
   }
   async function loadWho() {
     const server = panel.server, box = panel.root.querySelector('.who-body');
@@ -621,19 +717,25 @@
       const active = w.people.filter(p => isActiveStatus(p.user.status));
       const canConnect = active.filter(p => p.standing).length, requestOnly = active.filter(p => !p.standing).length;
       const inactive = w.people.length - active.length;
+      const maybeActive = w.maybePeople.filter(u => isActiveStatus(u.status)).length;
       const LIMIT = 40;
       const person = u => `<button type="button" class="person${isActiveStatus(u.status) ? '' : ' off'}" data-user="${esc(u.name)}" title="Check ${esc(u.name)}">${esc(u.name)}${isActiveStatus(u.status) ? '' : ` (${esc(String(u.status || 'inactive').toLowerCase())})`}</button>`;
-      box.innerHTML = !w.rules.length ? `<p class="muted">No active policy rule covers this server.</p>` : `
-        <div class="who-head"><p>${canConnect} ${canConnect == 1 ? 'person' : 'people'} can connect${requestOnly ? `, and ${requestOnly} more can request access` : ''}.${inactive ? ` ${inactive} group member${inactive == 1 ? ' isn\'t' : 's aren\'t'} active.` : ''}</p>
-          <button type="button" class="export" data-act="who-export" title="Download everyone with access as a CSV file">Export CSV</button></div>
-        <div class="grid">${w.rules.map(x => `<div class="rule grants_others">
+      const card = (x, maybe) => `<div class="rule ${maybe ? 'unknown' : 'grants_others'}">
           <h3>${esc(x.policy)} <span class="r">/ ${esc(x.rule)}</span></h3>
+          ${maybe ? `<p class="note">${esc(x.how)}</p>` : x.ad ? `<p>${esc(x.how)}</p>` : ''}
+          ${x.accounts ? `<p>Active Directory accounts: ${esc(x.accounts)}</p>` : ''}
           <p>${esc(x.privileges.join(', ') || 'No privileges listed')}${x.needsRequest ? '' : '. Standing access'}</p>
           ${x.conditions.length ? `<p class="note">${esc(x.conditions.join('. '))}</p>` : ''}
           ${x.allGroups.length ? x.allGroups.map(g => { const m = w.members[g] || [];
             return `<p class="grp"><b>${esc(g)}</b> <span class="muted">${m.filter(u => isActiveStatus(u.status)).length} active</span><br>${
               m.length ? m.slice(0, LIMIT).map(person).join(', ') + (m.length > LIMIT ? ` <span class="muted">and ${m.length - LIMIT} more, in the CSV</span>` : '') : '<span class="muted">No members</span>'}</p>`; }).join('')
-            : '<p class="muted">No user groups. It may grant access to workloads only.</p>'}</div>`).join('')}</div>
+            : '<p class="muted">No user groups. It may grant access to workloads only.</p>'}</div>`;
+      box.innerHTML = !w.rules.length && !w.maybe.length ? `<p class="muted">No active policy rule covers this server.</p>` : `
+        <div class="who-head"><p>${canConnect} ${canConnect == 1 ? 'person' : 'people'} can connect${requestOnly ? `, and ${requestOnly} more can request access` : ''}.${
+          maybeActive ? ` ${maybeActive} more might, through rules that couldn't be fully checked.` : ''}${inactive ? ` ${inactive} group member${inactive == 1 ? ' isn\'t' : 's aren\'t'} active.` : ''}</p>
+          <button type="button" class="export" data-act="who-export" title="Download everyone with access as a CSV file">Export CSV</button></div>
+        ${w.rules.length ? `<div class="grid">${w.rules.map(x => card(x, false)).join('')}</div>` : ''}
+        ${w.maybe.length ? `<h3 class="sub">Might also have access (${rulesWord(w.maybe.length)} couldn't be fully checked)</h3><div class="grid">${w.maybe.map(x => card(x, true)).join('')}</div>` : ''}
         <p class="muted">Click a name to check that person. Workloads aren't listed.</p>`;
     } catch (e) {
       if (panel.server === server) box.innerHTML = `<p class="err">${esc(e.status == 403 || e.status == 401 ? "Your account can't list the members of these groups." : e.message)}</p>`;
@@ -641,11 +743,13 @@
   }
   function exportWho(w) {
     const at = w.at.toISOString(), rows = [];
-    for (const x of w.rules) for (const g of x.allGroups) for (const u of w.members[g] || [])
-      rows.push([w.server.hostname, w.server.id, u.name, u.status, u.user_type, x.needsRequest ? 'on request' : 'standing',
-        x.policy, x.rule, g, x.privileges.join('; '), x.conditions.join('; '), at]);
+    for (const [list, match] of [[w.rules, 'matches'], [w.maybe, "couldn't check"]])
+      for (const x of list) for (const g of x.allGroups) for (const u of w.members[g] || [])
+        rows.push([w.server.hostname, w.server.id, u.name, u.status, u.user_type, match, x.needsRequest ? 'on request' : 'standing',
+          x.policy, x.rule, x.ad ? 'active directory account' : 'server', g, x.privileges.join('; '), x.accounts, x.conditions.join('; '), x.how, at]);
     downloadCsv(`OPA who has access - ${w.server.hostname} - ${at.slice(0, 10)}.csv`,
-      ['server', 'server_id', 'user', 'user_status', 'user_type', 'access', 'policy', 'rule', 'via_group', 'privileges', 'conditions', 'checked_at'], rows);
+      ['server', 'server_id', 'user', 'user_status', 'user_type', 'rule_match', 'access', 'policy', 'rule', 'rule_type', 'via_group',
+        'privileges', 'ad_accounts', 'conditions', 'matched_on', 'checked_at'], rows);
   }
 
   // =====================================================================
@@ -834,7 +938,7 @@
           <button class="x" data-act="refresh" title="Reload servers, policies and roles">Refresh</button>
           <button class="x close" data-act="close" aria-label="Close">×</button></div>${tabs}</header>
         <div class="list">${ready ? healthHtml(healthCache) : `<p class="msg">Checking ${hasAccess ? 'policies, ' : ''}servers and roles…</p>`}</div>
-        <footer>${hasAccess ? "Server rules only. Coverage ignores who is in each policy's groups. Worked out from policy data, not Okta's own check." : 'Policy checks are shown to security admins.'}</footer>`);
+        <footer>${hasAccess ? "Server and Active Directory account rules. Coverage ignores who is in each policy's groups. Worked out from policy data, not Okta's own check." : 'Policy checks are shown to security admins.'}</footer>`);
       wireCommon();
       slot.querySelectorAll('[data-export]').forEach(b => b.addEventListener('click', () => exportHealth(b.dataset.export)));
       if (!ready) loadHealth().then(() => { if (drawer.open && drawer.tab == 'health') drawDrawer(); })
@@ -901,7 +1005,7 @@
     // Which servers each active server rule matches, ignoring group membership.
     const key = (pid, rule) => `${pid}::${rule}`;
     const rules = new Map();
-    for (const p of activePolicies) for (const r of (p.rules || []).filter(r => r.resource_type == 'server_based_resource'))
+    for (const p of activePolicies) for (const r of (p.rules || []).filter(r => serverSelectors(r).length))
       rules.set(key(p.id, r.name), {policy: p.name, rule: r.name, matched: 0, unknown: 0});
     const uncovered = [];
     for (const s of d.access ? servers : []) {
@@ -1300,7 +1404,7 @@
         <button data-act="collapse" aria-expanded="true" title="Collapse">–</button>
         <button data-act="close" title="Close" aria-label="Close">×</button></header>
       <div class="body"></div>
-      <footer><span class="foot-text">Server access is worked out from policy data, not Okta's own check. Server rules only; secret folders and directory accounts aren't included.</span> <span class="fallback-note">The username wasn't found on this page, so this shows as a panel.</span></footer></section>`;
+      <footer><span class="foot-text">Server access is worked out from policy data, not Okta's own check. Server and Active Directory account rules; secret folder rules aren't included.</span> <span class="fallback-note">The username wasn't found on this page, so this shows as a panel.</span></footer></section>`;
     userView.root.addEventListener('click', e => {
       const btn = e.target.closest('button'), act = btn?.dataset.act;
       if (act == 'close') { userView.host.remove(); userView.lastUser = null; userView.dismissed = userKeyFromUrl(); }

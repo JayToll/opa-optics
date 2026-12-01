@@ -83,7 +83,7 @@ On `/t/{team}/servers/{id}/...`, a block appears under the server's name, inside
 - **Summary:** your groups that give access, the privileges granted (for example RDP as your own account) and any conditions (approved access request, gateway).
 - **Why?** opens the detail in place: each policy rule that applies to you, what it matched on (for example `system.os_type = windows`), and rules ruled out, with the reason.
 - **Check another user:** type a username to see whether that person has access to this server, through which rule and group. Disabled or deleted users are flagged.
-- **Who has access:** every active rule that covers the server, with its privileges, conditions and the groups it names, and the members of each group. Click a name to check that person. **Export CSV** downloads everyone with access, for server access reviews.
+- **Who has access:** every active rule that covers the server, including Active Directory account rules that name it, with its privileges, conditions, the Active Directory accounts involved, the groups it names and the members of each group. Rules that might cover the server but couldn't be fully checked are listed separately under **Might also have access**. Click a name to check that person. **Export CSV** downloads everyone with access, for server access reviews.
 
 The block pushes the page down rather than covering it. Your choice to show or hide the detail is remembered.
 
@@ -215,7 +215,9 @@ Features you can't use are hidden or show a short message. Everything else keeps
   3. the rule's selector matches the server: a named server, or labels;
   4. the person is in one of the policy's groups.
 
-  Labels are compared exactly. The `system.os_type` and `system.hostname` labels are worked out from the server's own details, because the API can return servers with no stored labels even when rules select on these.
+  Both kinds of rule that give server access are evaluated: **server rules**, and **Active Directory account rules**, which name the servers their accounts can be used on for RDP or SSH (by name or by label). A rule matches when any of its server selections matches.
+
+  Labels are compared exactly. System labels are worked out from the server's own details, because the API can return servers with no stored labels even when rules select on these: `system.hostname`, `system.canonical_name`, `system.os`, `system.os_type`, `system.cloud_provider`, and the AWS and GCP ones. Cloud details come from the admin server list (`/all_servers`), as the older server records can lack them. `system.azure_location` isn't in the server data the tool can read, so rules using it are listed under **Might also have access** rather than left out.
 - **Caching.** Policies, groups and servers load once per team and are reused across pages until you press **Refresh**.
 - **Page changes.** The console changes pages without reloading, so OPA Optics checks the address once a second and shows or hides its views to match.
 - **Placement in the page.** It finds the heading that shows the server or user name by its text, not by the console's class names, and adds its block after that heading's row. If the console redraws that part of the page, the block is put back. Access badges are added inside table cells whose text is exactly a server's hostname.
@@ -239,8 +241,8 @@ If your organisation controls browser extensions or scripts, check its rules bef
 ## Limitations
 
 - **Not Okta's own check.** Access results are reconstructed from policy data. Treat them as guidance, and confirm anything important in the console.
-- **Server rules only.** Secret folder and Active Directory rules aren't evaluated yet.
-- **Some labels aren't evaluated.** Only `system.os_type` and `system.hostname` are worked out from server details. Rules on other system labels show as "couldn't check" rather than "doesn't match".
+- **Server access only.** Server rules and Active Directory account rules are evaluated. Secret folder, database and SaaS app rules aren't.
+- **One system label isn't evaluated.** `system.azure_location` can't be worked out from the server data, so rules on it show as "couldn't check" (and under Might also have access) rather than "doesn't match".
 - **Simple label rules only.** It assumes each label selector uses single text values. Selectors with several labels or lists of values haven't been tested against Okta's behaviour.
 - **Conditions are shown, not evaluated.** Access requests, gateways and MFA are listed against each rule, but the tool doesn't check whether a request has been approved.
 - **People only in Who has access.** It lists members of the user groups named in each rule. Workloads aren't listed.
