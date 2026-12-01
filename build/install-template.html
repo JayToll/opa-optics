@@ -93,19 +93,21 @@ footer { margin-top: 48px; color: var(--muted); font-size: 14px; border-top: 1px
     <li>Click it again after a full page reload, or after signing in again.</li>
   </ol>
   <ul>
-    <li><strong>Home page:</strong> your servers appear in a list grouped by project, server type, name prefix, label or your access, with search. It opens automatically; untick Open automatically in the list if you’d rather open it with the Grouped servers button. Clicking a server opens its Accounts page.</li>
-    <li><strong>Health tab</strong> (admins, in the same list): checks policies (inactive, matching no servers, nobody in their groups, servers no policy covers), server agents (not seen recently, behind the latest version in use) and admin roles, each with a CSV export.</li>
+    <li><strong>Home page:</strong> your servers appear in a list grouped by project, server type, name prefix, label or (security admins) your access, with search. It opens automatically; untick Open automatically in the list if you’d rather open it with the Grouped servers button. Clicking a server opens its Accounts page.</li>
+    <li><strong>Health tab</strong> (admins, in the same list): checks server agents (not seen recently, behind the latest version in use) and admin roles, and for security admins also policies (inactive, matching no servers, nobody in their groups, servers no policy covers), each with a CSV export.</li>
     <li><strong>Licence tab</strong> (admins): estimates resource units from users, servers, SaaS apps and Active Directory accounts, and compares them with the number bought. An estimate only, not a quote.</li>
-    <li><strong>Server pages:</strong> a banner along the bottom of the page shows the policy rules that give you access to that server, what matched, through which of your groups, and any conditions such as an access request.</li>
-    <li><strong>User pages:</strong> a panel lists the servers that user can reach, separating standing access from access that needs an approved request, with the policy, rule and group behind each. Export CSV downloads it for access reviews. The panel also lists the devices the user has enrolled, and flags any still active on a disabled or deleted user.</li>
+    <li><strong>Server pages</strong> (security admins): under the server’s name, the policy rules that give you access, what matched, through which of your groups, and any conditions such as an access request. Check another user shows whether a named user has access, and Who has access lists everyone who can reach the server, with a CSV export.</li>
+    <li><strong>User pages:</strong> under the username, the servers that user can reach (security admins), separating standing access from access that needs an approved request, with the policy, rule and group behind each and a CSV export; and the devices the user has enrolled (admins), flagging any still active on a disabled or deleted user.</li>
+    <li><strong>Server lists</strong> (security admins): Connect, Request or No access badges next to server names in the console’s own tables.</li>
   </ul>
 
   <h2>How it handles data</h2>
   <ul>
     <li>Read-only. It only makes requests to the same Okta Privileged Access address you are signed in to.</li>
     <li>It uses your existing console session. The session token is read when needed and is never stored, logged or sent anywhere else.</li>
-    <li>Explaining policy access needs permission to read security policies, which admin roles have. Without it, the grouped list still works and the access details are hidden.</li>
-    <li>It remembers your chosen grouping in your browser, for that console only.</li>
+    <li>Policy detail is shown only to users holding the security admin role. It reads your roles from your groups, and other users never request security policies. This is a display rule: Okta’s role assignments are what control who can read policies.</li>
+    <li>It adds its own blocks and badges to the console’s page, and never changes the console’s own content.</li>
+    <li>It remembers your grouping and position choices in your browser, for that console only.</li>
     <li>CSV exports contain usernames, server names and access details. Store and share them as you would any access review evidence.</li>
   </ul>
 
